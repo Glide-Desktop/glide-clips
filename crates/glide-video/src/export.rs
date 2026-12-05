@@ -484,10 +484,10 @@ fn retime(sample: &gst::Sample, offset: gst::ClockTime) -> Option<gst::Buffer> {
     Some(copy)
 }
 
-fn silence(audio: &AppSrc, from: gst::ClockTime, length: gst::ClockTime) {
+fn silence(audio: &AppSrc, cancel: &AtomicBool, from: gst::ClockTime, length: gst::ClockTime) {
     let chunk = gst::ClockTime::from_mseconds(100);
     let mut at = gst::ClockTime::ZERO;
-    while at < length {
+    while at < length && !cancel.load(Ordering::Relaxed) {
         let span = chunk.min(length - at);
         let frames = span.nseconds() * 48_000 / 1_000_000_000;
         let Ok(mut buffer) = gst::Buffer::with_size(frames as usize * 4) else { return };
@@ -665,7 +665,7 @@ fn decode_into(pass: &Pass<'_>, cancel: &AtomicBool, sender: &UnboundedSender<Pr
     });
     let _ = pipeline.set_state(gst::State::Null);
     if !audio_seen.load(Ordering::Relaxed) {
-        silence(&encoder.audio, offset, gst::ClockTime::from_nseconds(length.as_nanos() as u64));
+        silence(&encoder.audio, cancel, offset, gst::ClockTime::from_nseconds(length.as_nanos() as u64));
     }
     outcome
 }
@@ -754,15 +754,6 @@ fn streams_of(uri: &str) -> Result<Vec<gst::Caps>, String> {
             return;
         }
         let sink = AppSink::builder().sync(false).max_buffers(1).build();
-        if pipeline.add(&sink).is_err() {
-            return;
-        }
-        let _ = sink.sync_state_with_parent();
-        if let Some(input) = sink.static_pad("sink")
-            && pad.link(&input).is_ok()
-        {
-            counter.fetch_add(1, Ordering::SeqCst);
-        }
         let store = sink_found.clone();
         sink.set_callbacks(
             gstreamer_app::AppSinkCallbacks::builder()
@@ -776,6 +767,15 @@ fn streams_of(uri: &str) -> Result<Vec<gst::Caps>, String> {
                 })
                 .build(),
         );
+        if pipeline.add(&sink).is_err() {
+            return;
+        }
+        let _ = sink.sync_state_with_parent();
+        if let Some(input) = sink.static_pad("sink")
+            && pad.link(&input).is_ok()
+        {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
     });
     {
         let _halt = Halt(&pipeline);

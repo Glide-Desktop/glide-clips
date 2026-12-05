@@ -89,13 +89,20 @@ fn grab(playbin: &gst::Element, sink: &AppSink, at: Duration, accurate: bool) ->
     let info = gstreamer_video::VideoInfo::from_caps(caps).ok()?;
     let buffer = sample.buffer()?;
     let map = buffer.map_readable().ok()?;
-    let (width, height, stride) = (info.width(), info.height(), info.stride()[0] as usize);
-    let row = width as usize * 4;
+    let rgba = pack(map.as_slice(), info.width(), info.height(), info.stride()[0])?;
+    Some((info.width(), info.height(), rgba))
+}
+
+fn pack(data: &[u8], width: u32, height: u32, stride: i32) -> Option<Vec<u8>> {
+    let (row, stride) = (width as usize * 4, usize::try_from(stride).ok()?);
+    if stride < row || stride == 0 {
+        return None;
+    }
     let mut rgba = Vec::with_capacity(row * height as usize);
-    for line in map.as_slice().chunks(stride).take(height as usize) {
+    for line in data.chunks(stride).take(height as usize) {
         rgba.extend_from_slice(line.get(..row)?);
     }
-    Some((width, height, rgba))
+    (rgba.len() == row * height as usize).then_some(rgba)
 }
 
 fn run(uri: &str, width: u32, requests: &Receiver<Request>, results: &UnboundedSender<Frame>) -> Result<(), String> {
@@ -131,12 +138,8 @@ pub fn sample_rgba(sample: &gst::Sample) -> Option<Frame> {
     let info = gstreamer_video::VideoInfo::from_caps(converted.caps()?).ok()?;
     let buffer = converted.buffer()?;
     let map = buffer.map_readable().ok()?;
-    let (width, height, stride) = (info.width(), info.height(), info.stride()[0] as usize);
-    let row = width as usize * 4;
-    let mut rgba = Vec::with_capacity(row * height as usize);
-    for line in map.as_slice().chunks(stride).take(height as usize) {
-        rgba.extend_from_slice(line.get(..row)?);
-    }
+    let (width, height) = (info.width(), info.height());
+    let rgba = pack(map.as_slice(), width, height, info.stride()[0])?;
     let at = buffer.pts().map_or(Duration::ZERO, |pts| Duration::from_nanos(pts.nseconds()));
     Some(Frame { tag: 0, at, width, height, rgba })
 }
@@ -184,6 +187,15 @@ mod tests {
             ]
         );
         assert!(strip_times(Duration::from_secs(5), 0).is_empty());
+    }
+
+    #[test]
+    fn packing_rejects_bad_strides_and_short_buffers() {
+        assert_eq!(pack(&[1, 2, 3, 4, 0, 5, 6, 7, 8, 0], 1, 2, 5), Some(vec![1, 2, 3, 4, 5, 6, 7, 8]));
+        assert_eq!(pack(&[0; 8], 1, 2, 0), None);
+        assert_eq!(pack(&[0; 8], 1, 2, -4), None);
+        assert_eq!(pack(&[0; 8], 1, 2, 2), None);
+        assert_eq!(pack(&[0; 4], 1, 2, 4), None);
     }
 
     #[test]
