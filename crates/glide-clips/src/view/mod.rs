@@ -6,10 +6,10 @@ pub mod states;
 pub mod welcome;
 
 use glide_sdk::theme::TextStyle;
-use glide_sdk::widget::{self as ui};
+use glide_sdk::widget::{self as ui, glass_style};
 use glide_sdk::{Dialog, Tone};
-use iced::widget::{column, stack, text_input};
-use iced::{Element, Rectangle, Size};
+use iced::widget::{column, container, stack, text_input};
+use iced::{Border, Element, Padding, Rectangle, Size};
 
 use crate::app::{App, Message};
 use crate::i18n::Key;
@@ -18,6 +18,14 @@ pub const ADDRESS_FIELD: &str = "glide-clips-address";
 pub const HUD_WIDTH: f32 = 640.0;
 pub const HUD_HEIGHT: f32 = 82.0;
 pub const HUD_BOTTOM: f32 = 24.0;
+
+pub(crate) fn glass_panel<'a>(
+    content: impl Into<Element<'a, Message>>, padding: Padding,
+) -> container::Container<'a, Message> {
+    container(content)
+        .padding(padding)
+        .style(|_| container::Style { border: Border { radius: 12.0.into(), ..glass_style().border }, ..glass_style() })
+}
 
 #[must_use]
 pub fn hud_rect(size: Size) -> Rectangle {

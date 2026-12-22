@@ -1,12 +1,13 @@
 use glide_sdk::theme::TextStyle;
 use glide_sdk::widget::player::{self, clock, glass_tag, trim_bar};
-use glide_sdk::widget::{self as ui, glass_style};
+use glide_sdk::widget::{self as ui};
 use iced::widget::{Space, button, column, container, image, mouse_area, row, stack};
-use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Padding};
+use iced::{Alignment, Background, Border, Color, Element, Fill, Padding};
 
 use crate::app::{App, Media, Message, Mode};
 use crate::i18n::{self, Key};
 use crate::icons::Icon;
+use crate::view::glass_panel;
 use crate::view::player::ink;
 
 pub const PANEL_GAP: f32 = 24.0;
@@ -15,12 +16,6 @@ pub const CLIPS_PANEL: f32 = 40.0 + 6.0 + 76.0 + 20.0;
 pub const PANEL_RADIUS: f32 = 12.0;
 const CLIP_HEIGHT: f32 = 60.0;
 const CLIP_RADIUS: f32 = 6.0;
-
-fn glass_panel<'a>(content: impl Into<Element<'a, Message>>, padding: Padding) -> container::Container<'a, Message> {
-    container(content)
-        .padding(padding)
-        .style(|_| container::Style { border: Border { radius: 12.0.into(), ..glass_style().border }, ..glass_style() })
-}
 
 fn glass_button(
     label: &str, glyph: Option<Icon>, primary: bool, height: f32, message: Option<Message>,
@@ -404,9 +399,4 @@ fn clip_length<'a>(length: std::time::Duration) -> Element<'a, Message> {
         ..container::Style::default()
     })
     .into()
-}
-
-#[must_use]
-pub fn unused_length() -> Length {
-    Length::Shrink
 }

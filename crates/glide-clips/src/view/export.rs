@@ -377,6 +377,5 @@ pub fn layer(app: &App) -> Option<Element<'_, Message>> {
             Some(running(app, *progress, *started, *hardware, name))
         }
         Exporting::Done(path) => Some(done(app, path)),
-        Exporting::Failed => None,
     }
 }
