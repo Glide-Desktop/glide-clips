@@ -14,7 +14,7 @@ depends=(
 )
 optdepends=(
     'intel-media-driver: hardware video decoding on Intel graphics'
-    'libva-mesa-driver: hardware video decoding on AMD graphics'
+    'mesa: hardware video decoding on AMD graphics'
 )
 makedepends=(git cargo pkgconf)
 options=(!lto !debug)

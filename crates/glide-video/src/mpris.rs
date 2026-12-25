@@ -3,11 +3,11 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use zbus::blocking::Connection;
-use zbus::blocking::connection::Builder;
+use glide_bus::Connection;
+use glide_bus::connection::Builder;
 use zbus::fdo::RequestNameFlags;
 use zbus::names::BusName;
-use zbus::zvariant::{ObjectPath, OwnedValue, Value};
+use zbus::{ObjectPath, OwnedVariant, Variant};
 
 use crate::player::Playback;
 
@@ -55,47 +55,47 @@ fn shown_rate(rate: f64) -> f64 {
     if rate.is_finite() && rate != 0.0 { rate } else { 1.0 }
 }
 
-fn owned(value: Value<'_>) -> Option<OwnedValue> {
-    OwnedValue::try_from(value).ok()
+fn owned(value: Variant<'_>) -> Option<OwnedVariant> {
+    OwnedVariant::try_from(value).ok()
 }
 
-fn metadata(state: &State) -> HashMap<String, OwnedValue> {
+fn metadata(state: &State) -> HashMap<String, OwnedVariant> {
     let mut map = HashMap::new();
     if state.status.is_none() {
         return map;
     }
     let track = format!("/org/glide/Clips/track/{}", state.track);
     if let Ok(path) = ObjectPath::try_from(track)
-        && let Some(value) = owned(Value::ObjectPath(path))
+        && let Some(value) = owned(Variant::ObjectPath(path))
     {
         map.insert("mpris:trackid".into(), value);
     }
-    let mut put = |key: &str, value: Value<'_>| {
+    let mut put = |key: &str, value: Variant<'_>| {
         if let Some(value) = owned(value) {
             map.insert(key.into(), value);
         }
     };
-    put("xesam:title", Value::from(state.title.clone()));
+    put("xesam:title", Variant::from(state.title.clone()));
     if !state.artist.is_empty() {
-        put("xesam:artist", Value::from(vec![state.artist.clone()]));
+        put("xesam:artist", Variant::from(vec![state.artist.clone()]));
     }
     if !state.album.is_empty() {
-        put("xesam:album", Value::from(state.album.clone()));
+        put("xesam:album", Variant::from(state.album.clone()));
     }
     if let Some(art) = &state.art {
-        put("mpris:artUrl", Value::from(art.clone()));
+        put("mpris:artUrl", Variant::from(art.clone()));
     }
     if let Some(length) = state.length {
-        put("mpris:length", Value::I64(length.as_micros() as i64));
+        put("mpris:length", Variant::I64(length.as_micros() as i64));
     }
     map
 }
 
 #[must_use]
-pub fn changes(before: &State, after: &State) -> Vec<(&'static str, Value<'static>)> {
-    let mut changed: Vec<(&'static str, Value<'static>)> = Vec::new();
+pub fn changes(before: &State, after: &State) -> Vec<(&'static str, Variant<'static>)> {
+    let mut changed: Vec<(&'static str, Variant<'static>)> = Vec::new();
     if status(before) != status(after) {
-        changed.push(("PlaybackStatus", Value::from(status(after))));
+        changed.push(("PlaybackStatus", Variant::from(status(after))));
     }
     let meta = (
         &before.track,
@@ -109,28 +109,28 @@ pub fn changes(before: &State, after: &State) -> Vec<(&'static str, Value<'stati
     let now =
         (&after.track, &after.title, &after.artist, &after.album, &after.art, after.length, after.status.is_some());
     if meta != now {
-        let map: HashMap<String, Value<'static>> =
-            metadata(after).into_iter().map(|(key, value)| (key, Value::from(value))).collect();
-        changed.push(("Metadata", Value::from(map)));
+        let map: HashMap<String, Variant<'static>> =
+            metadata(after).into_iter().map(|(key, value)| (key, Variant::from(value))).collect();
+        changed.push(("Metadata", Variant::from(map)));
     }
     if (shown_rate(before.rate) - shown_rate(after.rate)).abs() > f64::EPSILON {
-        changed.push(("Rate", Value::F64(shown_rate(after.rate))));
+        changed.push(("Rate", Variant::F64(shown_rate(after.rate))));
     }
     if (before.volume - after.volume).abs() > f64::EPSILON {
-        changed.push(("Volume", Value::F64(after.volume)));
+        changed.push(("Volume", Variant::F64(after.volume)));
     }
     if before.chapters != after.chapters {
-        changed.push(("CanGoNext", Value::Bool(after.chapters)));
-        changed.push(("CanGoPrevious", Value::Bool(after.chapters)));
+        changed.push(("CanGoNext", Variant::Bool(after.chapters)));
+        changed.push(("CanGoPrevious", Variant::Bool(after.chapters)));
     }
     let loaded = after.status.is_some();
     if before.status.is_some() != loaded {
-        changed.push(("CanPlay", Value::Bool(loaded)));
-        changed.push(("CanPause", Value::Bool(loaded)));
+        changed.push(("CanPlay", Variant::Bool(loaded)));
+        changed.push(("CanPause", Variant::Bool(loaded)));
     }
     let seekable = after.length.is_some();
     if before.length.is_some() != seekable {
-        changed.push(("CanSeek", Value::Bool(seekable)));
+        changed.push(("CanSeek", Variant::Bool(seekable)));
     }
     changed
 }
@@ -252,7 +252,7 @@ impl Player {
     }
 
     #[zbus(property)]
-    fn metadata(&self) -> HashMap<String, OwnedValue> {
+    fn metadata(&self) -> HashMap<String, OwnedVariant> {
         metadata(&self.read())
     }
 
@@ -337,7 +337,7 @@ impl Server {
             .map_err(|err| err.to_string())?;
         let name = format!("org.mpris.MediaPlayer2.{}.instance{}", desktop.replace('-', "_"), std::process::id());
         connection
-            .request_name_with_flags(name.as_str(), RequestNameFlags::DoNotQueue.into())
+            .request_name_with_flags(name.as_str(), RequestNameFlags::DO_NOT_QUEUE)
             .map_err(|err| err.to_string())?;
         let (notes, inbox) = mpsc::channel();
         let shared = state.clone();
@@ -371,7 +371,7 @@ fn announce(connection: &Connection, shared: &Mutex<State>, inbox: &mpsc::Receiv
             Note::State(state) => {
                 let before =
                     std::mem::replace(&mut *shared.lock().unwrap_or_else(PoisonError::into_inner), state.clone());
-                let properties: HashMap<&str, Value<'_>> = changes(&before, &state).into_iter().collect();
+                let properties: HashMap<&str, Variant<'_>> = changes(&before, &state).into_iter().collect();
                 if properties.is_empty() {
                     continue;
                 }
@@ -435,7 +435,7 @@ mod tests {
         server.update(playing());
         let client = Builder::address(address.as_str()).unwrap().build().unwrap();
         let name = format!("org.mpris.MediaPlayer2.glide_clips.instance{}", std::process::id());
-        let proxy = zbus::blocking::Proxy::new(&client, name.as_str(), PATH, PLAYER).unwrap();
+        let proxy = glide_bus::Proxy::new(&client, name.as_str(), PATH, PLAYER).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut status = String::new();
         while std::time::Instant::now() < deadline && status != "Playing" {
@@ -447,7 +447,7 @@ mod tests {
         let first = futures_executor::block_on(futures_util::StreamExt::next(&mut commands));
         let second = futures_executor::block_on(futures_util::StreamExt::next(&mut commands));
         let length: i64 = proxy
-            .get_property::<HashMap<String, OwnedValue>>("Metadata")
+            .get_property::<HashMap<String, OwnedVariant>>("Metadata")
             .ok()
             .and_then(|map| map.get("mpris:length").cloned())
             .and_then(|value| i64::try_from(value).ok())

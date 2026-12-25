@@ -21,7 +21,7 @@ pub enum Call {
 }
 
 impl Call {
-    fn send(&self, connection: &zbus::blocking::Connection) -> zbus::Result<()> {
+    fn send(&self, connection: &glide_bus::Connection) -> zbus::Result<()> {
         let to = (Some(BUS_NAME), PATH, Some(INTERFACE));
         match self {
             Self::Aspect(width, height) => connection.call_method(to.0, to.1, to.2, "SetAspect", &(*width, *height)),
@@ -44,10 +44,10 @@ fn worker() -> Option<Sender<Call>> {
     let slot = WORKER.get_or_init(|| {
         let (sender, receiver) = channel::<Call>();
         let spawned = std::thread::Builder::new().name("glide-window-traits".into()).spawn(move || {
-            let mut connection: Option<zbus::blocking::Connection> = None;
+            let mut connection: Option<glide_bus::Connection> = None;
             while let Ok(call) = receiver.recv() {
                 if connection.is_none() {
-                    connection = zbus::blocking::Connection::session().ok();
+                    connection = glide_bus::Connection::session().ok();
                 }
                 let Some(bus) = &connection else { continue };
                 if let Err(err) = call.send(bus) {
