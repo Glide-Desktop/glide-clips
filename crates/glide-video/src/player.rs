@@ -80,6 +80,7 @@ pub struct Player {
     playbin: gst::Element,
     sink: Option<gst::Element>,
     rate: f64,
+    stop: Option<Duration>,
     collection: Option<gst::StreamCollection>,
 }
 
@@ -158,7 +159,7 @@ impl Player {
         if playbin.set_state(gst::State::Paused).is_err() {
             tracing::debug!("playbin refused to preroll; the bus carries the reason");
         }
-        Ok(Self { playbin, sink, rate: 1.0, collection: None })
+        Ok(Self { playbin, sink, rate: 1.0, stop: None, collection: None })
     }
 
     pub fn events(&self) -> impl Stream<Item = Event> + Send + 'static {
@@ -212,25 +213,28 @@ impl Player {
         (stop >= 0).then(|| stop as f64 / f64::from(gst::ffi::GST_FORMAT_PERCENT_MAX as u32))
     }
 
-    pub fn seek(&self, to: Duration, accurate: bool) {
+    pub fn seek(&mut self, to: Duration, accurate: bool, stop: Option<Duration>) -> bool {
+        self.stop = stop;
         let flags = if accurate {
             gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE
         } else {
             gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT | gst::SeekFlags::SNAP_NEAREST
         };
-        self.seek_rate(to, self.rate, flags);
+        self.seek_rate(to, self.rate, flags)
     }
 
-    fn seek_rate(&self, to: Duration, rate: f64, flags: gst::SeekFlags) {
+    fn seek_rate(&self, to: Duration, rate: f64, flags: gst::SeekFlags) -> bool {
         let at = gst::ClockTime::from_nseconds(to.as_nanos() as u64);
         let result = if rate >= 0.0 {
-            self.playbin.seek(rate, flags, gst::SeekType::Set, at, gst::SeekType::None, gst::ClockTime::NONE)
+            let stop = self.stop.map(|stop| gst::ClockTime::from_nseconds(stop.as_nanos() as u64));
+            self.playbin.seek(rate, flags, gst::SeekType::Set, at, gst::SeekType::Set, stop)
         } else {
             self.playbin.seek(rate, flags, gst::SeekType::Set, gst::ClockTime::ZERO, gst::SeekType::Set, at)
         };
-        if let Err(err) = result {
+        if let Err(err) = &result {
             tracing::debug!("seek: {err}");
         }
+        result.is_ok()
     }
 
     pub fn set_rate(&mut self, rate: f64) {
@@ -253,11 +257,11 @@ impl Player {
             let event = gst::event::Step::new(gst::format::Buffers::ONE, 1.0, true, false);
             if !self.sink.as_ref().is_some_and(|sink| sink.send_event(event)) {
                 let at = self.position().unwrap_or_default() + frame;
-                self.seek(at, true);
+                self.seek_rate(at, self.rate, gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE);
             }
         } else {
             let at = self.position().unwrap_or_default().saturating_sub(frame);
-            self.seek(at, true);
+            self.seek_rate(at, self.rate, gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE);
         }
     }
 
@@ -361,7 +365,7 @@ fn translate(playbin: &gst::Element, message: &gst::Message) -> Option<Event> {
         })),
         MessageView::DurationChanged(_) => Some(Event::Duration),
         MessageView::Buffering(buffering) => Some(Event::Buffering(buffering.percent().clamp(0, 100) as u8)),
-        MessageView::AsyncDone(_) => Some(Event::SeekDone),
+        MessageView::AsyncDone(_) | MessageView::StepDone(_) => Some(Event::SeekDone),
         MessageView::Eos(_) => Some(Event::Eos),
         MessageView::Error(error) => {
             Some(Event::Failed(crate::media::classify(&error.error(), error.debug().as_deref())))

@@ -50,9 +50,9 @@ fn opens_paused_and_reports_tracks_and_duration() {
 fn plays_seeks_and_reaches_the_end() {
     let _serial = serial();
     let path = fixture("seek.mkv", 3, &[]);
-    let player = Player::open(&uri(&path), &headless()).unwrap();
+    let mut player = Player::open(&uri(&path), &headless()).unwrap();
     wait(&player, |event| matches!(event, Event::State(Playback::Paused)));
-    player.seek(Duration::from_secs(2), true);
+    player.seek(Duration::from_secs(2), true, None);
     let deadline = Instant::now() + WAIT;
     let mut at = None;
     while Instant::now() < deadline {
@@ -66,6 +66,25 @@ fn plays_seeks_and_reaches_the_end() {
     assert!((at.as_secs_f64() - 2.0).abs() < 0.1, "{at:?}");
     player.play();
     wait(&player, |event| matches!(event, Event::Eos));
+}
+
+#[test]
+fn a_stop_position_ends_playback_there_also_after_a_speed_change() {
+    let _serial = serial();
+    let path = fixture("stop.mkv", 5, &[]);
+    let mut player = Player::open(&uri(&path), &headless()).unwrap();
+    wait(&player, |event| matches!(event, Event::State(Playback::Paused)));
+    assert!(player.seek(Duration::from_secs(1), true, Some(Duration::from_secs(2))));
+    wait(&player, |event| matches!(event, Event::SeekDone));
+    player.set_rate(1.5);
+    player.play();
+    wait(&player, |event| matches!(event, Event::Eos));
+    let at = player.position().expect("a position at the end");
+    assert!((at.as_secs_f64() - 2.0).abs() < 0.15, "{at:?}");
+    assert!(player.seek(Duration::from_secs(4), true, None));
+    wait(&player, |event| matches!(event, Event::Eos));
+    let at = player.position().expect("a position at the end");
+    assert!(at.as_secs_f64() > 4.5, "{at:?}");
 }
 
 #[test]

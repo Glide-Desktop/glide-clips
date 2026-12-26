@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -8,9 +8,11 @@ use glide_video::media::{Chapter, Failure, Kind, TrackKind, Tracks};
 use glide_video::player::{Cue, Playback, Player};
 use iced::widget::image::Handle;
 
-use super::STRIP;
+use super::{FRAMES_KEPT, SEEK_PATIENCE, STRIP};
 use crate::memory;
 use crate::timeline::Timeline;
+
+const LAST_FRAME: Duration = Duration::from_millis(40);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Aspect {
@@ -37,7 +39,6 @@ pub struct Media {
     pub volume: f64,
     pub muted: bool,
     pub repeat: bool,
-    pub on_top: bool,
     pub chapters: Vec<Chapter>,
     pub tracks: Tracks,
     pub selected: Vec<String>,
@@ -53,15 +54,17 @@ pub struct Media {
     pub timeline: Timeline,
     pub clip: usize,
     pub frames: HashMap<u32, Handle>,
+    pub frame_order: VecDeque<u32>,
     pub chapter_frames: HashMap<usize, Handle>,
     pub strip: Vec<Option<Handle>>,
     pub hover: Option<u32>,
     pub grabber: Option<Grabber>,
     pub grabbers: HashMap<usize, Grabber>,
-    pub strip_grabbers: Vec<Grabber>,
     pub feed: u64,
     pub loaded: usize,
     pub handoff: Option<(Duration, bool)>,
+    pub seeking: Option<Instant>,
+    pub next_seek: Option<(Duration, bool)>,
     pub restore: Option<Vec<String>>,
     pub video_subtitles: bool,
     pub prefer_external: bool,
@@ -69,6 +72,8 @@ pub struct Media {
     pub sidecar_on: bool,
     pub generation: u64,
     pub remembered: Option<memory::Entry>,
+    pub tracks_restored: bool,
+    pub art: Option<String>,
     pub cover: Option<Handle>,
     pub details: bool,
     pub playing_since_open: bool,
@@ -95,7 +100,6 @@ impl Media {
             volume: 0.7,
             muted: false,
             repeat: false,
-            on_top: false,
             chapters: Vec::new(),
             tracks: Tracks::default(),
             selected: Vec::new(),
@@ -111,15 +115,17 @@ impl Media {
             timeline: Timeline::whole(Duration::ZERO),
             clip: 0,
             frames: HashMap::new(),
+            frame_order: VecDeque::new(),
             chapter_frames: HashMap::new(),
             strip: vec![None; STRIP],
             hover: None,
             grabber: None,
             grabbers: HashMap::new(),
-            strip_grabbers: Vec::new(),
             feed: generation,
             loaded: crate::timeline::MAIN,
             handoff: None,
+            seeking: None,
+            next_seek: None,
             restore: None,
             video_subtitles: false,
             prefer_external: false,
@@ -127,6 +133,8 @@ impl Media {
             sidecar_on: false,
             generation,
             remembered: None,
+            tracks_restored: false,
+            art: None,
             cover: None,
             details: false,
             playing_since_open: false,
@@ -145,6 +153,47 @@ impl Media {
     #[must_use]
     pub fn playing(&self) -> bool {
         self.playback == Playback::Playing
+    }
+
+    #[must_use]
+    pub fn in_flight(&self) -> bool {
+        self.seeking.is_some_and(|since| since.elapsed() < SEEK_PATIENCE)
+    }
+
+    pub(crate) fn seek(&mut self, to: Duration, accurate: bool) {
+        if let Some((at, _)) = &mut self.handoff {
+            *at = to;
+            return;
+        }
+        if self.in_flight() {
+            self.next_seek = Some((to, accurate));
+            return;
+        }
+        self.next_seek = None;
+        let edited = self.timeline.edited();
+        let stop = self.timeline.clips.get(self.clip).filter(|_| edited).map(|clip| clip.end);
+        let to = stop.map_or(to, |stop| to.min(stop.saturating_sub(LAST_FRAME)));
+        if let Some(player) = &mut self.player {
+            self.seeking = player.seek(to, accurate || edited, stop).then(Instant::now);
+        }
+    }
+
+    pub(crate) fn seek_done(&mut self) {
+        self.seeking = None;
+        if let Some((to, accurate)) = self.next_seek.take() {
+            self.seek(to, accurate);
+        }
+    }
+
+    pub(crate) fn keep_frame(&mut self, bucket: u32, frame: Handle) {
+        if self.frames.insert(bucket, frame).is_none() {
+            self.frame_order.push_back(bucket);
+        }
+        if self.frame_order.len() > FRAMES_KEPT
+            && let Some(oldest) = self.frame_order.pop_front()
+        {
+            self.frames.remove(&oldest);
+        }
     }
 
     #[must_use]
@@ -194,5 +243,6 @@ pub fn title_of(uri: &str, path: Option<&Path>) -> String {
     if let Some(name) = path.and_then(Path::file_name) {
         return name.to_string_lossy().into_owned();
     }
-    uri.rsplit('/').find(|part| !part.is_empty()).unwrap_or(uri).to_string()
+    let last = uri.rsplit('/').find(|part| !part.is_empty()).unwrap_or(uri);
+    String::from_utf8_lossy(&glide_config::uri::decode(last)).into_owned()
 }

@@ -239,6 +239,14 @@ pub fn text_at(lines: &[Line], at: Duration) -> Option<String> {
 }
 
 #[must_use]
+pub fn next_change(lines: &[Line], at: Duration) -> Option<Duration> {
+    let started = lines.partition_point(|line| line.start <= at);
+    let first = started.saturating_sub(64);
+    let ends = lines[first..started].iter().map(|line| line.end).filter(|end| *end > at);
+    lines.get(started).map(|line| line.start).into_iter().chain(ends).min()
+}
+
+#[must_use]
 pub fn ass_text(raw: &str) -> String {
     let line = raw.trim();
     let body = if let Some(rest) = line.strip_prefix("Dialogue:") {
@@ -315,6 +323,14 @@ mod tests {
         assert_eq!(text_at(&lines, Duration::from_millis(3700)).as_deref(), Some("Дивись,\nтуман\nУгорі, з комою"));
         assert_eq!(text_at(&lines, Duration::from_millis(4500)).as_deref(), Some("Угорі, з комою"));
         assert_eq!(text_at(&lines, Duration::from_secs(6)), None);
+        let mut at = Duration::ZERO;
+        while let Some(change) = next_change(&lines, at) {
+            let before = change.saturating_sub(Duration::from_millis(1));
+            assert_eq!(text_at(&lines, at), text_at(&lines, before), "nothing changes before {change:?}");
+            assert_ne!(text_at(&lines, before), text_at(&lines, change), "the text changes at {change:?}");
+            at = change;
+        }
+        assert!(text_at(&lines, at).is_none(), "the last change is the end of the last line");
     }
 
     #[test]

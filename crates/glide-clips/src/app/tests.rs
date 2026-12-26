@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use super::{LaunchArgs, player_subtitle, read_by_app, sidecar_language, sidecar_track};
+use super::{FRAMES_KEPT, LaunchArgs, Media, player_subtitle, read_by_app, sidecar_language, sidecar_track, title_of};
 
 #[test]
 fn sidecar_languages_come_from_the_file_name() {
@@ -19,6 +19,24 @@ fn subtitle_files_the_app_reads_never_reach_playbin_whose_suburi_selection_races
     assert!(!read_by_app("file:///v/a.sub"));
     assert_eq!(player_subtitle(Some("file:///v/a.sub")).as_deref(), Some("file:///v/a.sub"));
     assert_eq!(sidecar_track(Some("file:///v/a.uk.srt")).codec.as_deref(), Some("SubRip"));
+}
+
+#[test]
+fn an_address_is_titled_by_its_readable_last_part() {
+    assert_eq!(title_of("https://tv.example.ua/%D0%9A%D0%B0%D1%80%D0%BF%D0%B0%D1%82%D0%B8.mkv", None), "Карпати.mkv");
+    assert_eq!(title_of("https://tv.example.ua/a%FF/", None), "a\u{fffd}");
+}
+
+#[test]
+fn only_the_newest_preview_pictures_are_kept() {
+    let mut media = Media::new("file:///v/a.mkv".into(), None, 1);
+    let picture = iced::widget::image::Handle::from_rgba(1, 1, vec![0; 4]);
+    for bucket in 0..FRAMES_KEPT as u32 + 2 {
+        media.keep_frame(bucket, picture.clone());
+        media.keep_frame(bucket, picture.clone());
+    }
+    assert_eq!(media.frames.len(), FRAMES_KEPT);
+    assert!(!media.frames.contains_key(&1) && media.frames.contains_key(&2));
 }
 
 #[test]

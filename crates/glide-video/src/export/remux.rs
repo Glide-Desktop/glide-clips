@@ -43,28 +43,34 @@ pub(super) fn remux(job: &Job, cancel: &AtomicBool, sender: &UnboundedSender<Pro
         pad.link(&target).map_err(|err| format!("{err:?}"))?;
         sources.push(source);
     }
+    pipeline.set_state(gst::State::Playing).map_err(|err| err.to_string())?;
     if first.transform.turn != Turn::None {
         let orientation = format!("rotate-{}", first.transform.turn.degrees());
         let mut tags = gst::TagList::new();
         tags.get_mut().unwrap().add::<gst::tags::ImageOrientation>(&orientation.as_str(), gst::TagMergeMode::Replace);
-        for source in &sources {
-            let _ = source.static_pad("src").map(|pad| pad.push_event(gst::event::Tag::new(tags.clone())));
+        for (_, source) in streams.iter().zip(&sources).filter(|(caps, _)| is_video(caps)) {
+            if !source.send_event(gst::event::Tag::new(tags.clone())) {
+                return Err("the muxer refuses the orientation".into());
+            }
         }
     }
-    pipeline.set_state(gst::State::Playing).map_err(|err| err.to_string())?;
     let total: Duration = job.segments.iter().map(Segment::length).sum();
     let mut offset = gst::ClockTime::ZERO;
     for segment in &job.segments {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let took = copy_segment(segment, &streams, &sources, offset, total, cancel, sender)?;
+        let took = copy_segment(segment, &streams, &sources, &pipeline, offset, total, cancel, sender)?;
         offset += took;
     }
     for source in &sources {
         let _ = source.end_of_stream();
     }
-    wait_eos(&pipeline, cancel, || {})
+    wait_eos(&pipeline, None, cancel, || {})
+}
+
+fn is_video(caps: &gst::Caps) -> bool {
+    caps.structure(0).is_some_and(|structure| structure.name().starts_with("video/"))
 }
 
 fn expect_av(uri: &str) -> usize {
@@ -125,7 +131,7 @@ fn streams_of(uri: &str) -> Result<Vec<gst::Caps>, String> {
         preroll(&pipeline, &linked, expect_av(uri))?;
     }
     let mut caps = found.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-    caps.sort_by_key(|caps| caps.structure(0).map(|structure| !structure.name().starts_with("video/")));
+    caps.sort_by_key(|caps| !is_video(caps));
     if caps.is_empty() { Err("no streams to copy".into()) } else { Ok(caps) }
 }
 
@@ -162,9 +168,10 @@ fn copying(
         .build()
 }
 
+#[allow(clippy::too_many_arguments)] // One pass of the copy: the source segment, the open muxer and the job's controls
 fn copy_segment(
-    segment: &Segment, streams: &[gst::Caps], sources: &[AppSrc], offset: gst::ClockTime, total: Duration,
-    cancel: &AtomicBool, sender: &UnboundedSender<Progress>,
+    segment: &Segment, streams: &[gst::Caps], sources: &[AppSrc], output: &gst::Pipeline, offset: gst::ClockTime,
+    total: Duration, cancel: &AtomicBool, sender: &UnboundedSender<Progress>,
 ) -> Result<gst::ClockTime, String> {
     let pipeline = gst::Pipeline::new();
     let source = gst::ElementFactory::make("uridecodebin3")
@@ -225,13 +232,16 @@ fn copy_segment(
     pipeline.set_state(gst::State::Playing).map_err(|err| err.to_string())?;
     let done_before = Duration::from_nanos(offset.nseconds());
     let length = segment.length();
-    let outcome = wait_eos(&pipeline, cancel, || {
+    let outcome = wait_eos(&pipeline, Some(output), cancel, || {
         let at = pipeline
             .query_position::<gst::ClockTime>()
             .map_or(Duration::ZERO, |at| Duration::from_nanos(at.nseconds()).saturating_sub(segment.start).min(length));
         let fraction = (done_before + at).as_secs_f64() / total.as_secs_f64().max(0.001);
         let _ = sender.unbounded_send(Progress::Fraction(fraction.clamp(0.0, 1.0)));
     });
+    if outcome.is_err() || cancel.load(Ordering::Relaxed) {
+        let _ = output.set_state(gst::State::Null);
+    }
     let _ = pipeline.set_state(gst::State::Null);
     outcome?;
     let took = (*last_end.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).saturating_sub(offset);

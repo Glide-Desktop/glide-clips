@@ -116,33 +116,9 @@ fn actions<'a>(app: &'a App, media: &'a Media, form: &'a ExportForm, lossless_po
     .into()
 }
 
-fn switches<'a>(app: &'a App, media: &'a Media, form: &'a ExportForm, lossless_possible: bool) -> Element<'a, Message> {
-    let paint = app.paint;
-    let lossless_note = if lossless_possible { app.t(Key::LosslessNote) } else { app.t(Key::LosslessUnavailable) };
-    let hdr_source = media
-        .info
-        .as_ref()
-        .and_then(|info| info.video.as_ref())
-        .is_some_and(|video| video.hdr != glide_video::info::Hdr::Sdr);
-    column![
-        switch_row(
-            &paint,
-            app.t(Key::Lossless),
-            lossless_note,
-            form.lossless,
-            lossless_possible,
-            Message::ExportLossless
-        ),
-        switch_row(
-            &paint,
-            app.t(Key::KeepHdr),
-            app.t(Key::KeepHdrNote),
-            form.hdr,
-            hdr_source && form.codec != Codec::H264,
-            Message::ExportHdr
-        ),
-    ]
-    .into()
+fn lossless_row<'a>(app: &'a App, form: &'a ExportForm, lossless_possible: bool) -> Element<'a, Message> {
+    let note = if lossless_possible { app.t(Key::LosslessNote) } else { app.t(Key::LosslessUnavailable) };
+    switch_row(&app.paint, app.t(Key::Lossless), note, form.lossless, lossless_possible, Message::ExportLossless)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -159,8 +135,8 @@ impl std::fmt::Display for Place {
     }
 }
 
-fn folder_name(app: &App, folder: &Path) -> String {
-    if crate::update::user_dir("XDG_VIDEOS_DIR", "Videos").as_deref() == Some(folder) {
+fn folder_name(app: &App, videos: &Path, folder: &Path) -> String {
+    if videos == folder {
         return app.t(Key::VideosFolder).to_string();
     }
     folder.file_name().map_or_else(|| folder.to_string_lossy().into_owned(), |name| name.to_string_lossy().into_owned())
@@ -169,17 +145,16 @@ fn folder_name(app: &App, folder: &Path) -> String {
 fn places<'a>(app: &'a App, media: &'a Media, form: &'a ExportForm) -> Element<'a, Message> {
     let paint = app.paint;
     let mut folders: Vec<PathBuf> = vec![form.folder.clone()];
-    let candidates = [
-        crate::update::user_dir("XDG_VIDEOS_DIR", "Videos"),
-        media.path.as_deref().and_then(Path::parent).map(Path::to_path_buf),
-    ];
+    let candidates = [Some(form.videos.clone()), media.path.as_deref().and_then(Path::parent).map(Path::to_path_buf)];
     for folder in candidates.into_iter().flatten() {
         if !folders.contains(&folder) {
             folders.push(folder);
         }
     }
-    let mut options: Vec<Place> =
-        folders.into_iter().map(|folder| Place::Folder(folder.clone(), folder_name(app, &folder))).collect();
+    let mut options: Vec<Place> = folders
+        .into_iter()
+        .map(|folder| Place::Folder(folder.clone(), folder_name(app, &form.videos, &folder)))
+        .collect();
     let current = options.first().cloned();
     options.push(Place::Other(app.t(Key::OtherFolder).to_string()));
     let lead = ui::icon(Icon::Folder, 16.0, paint.fg_2());
@@ -250,7 +225,7 @@ fn form<'a>(app: &'a App, media: &'a Media, form: &'a ExportForm) -> Element<'a,
         Message::ExportCodec,
     );
     let codec = column![codecs, ui::text(app.t(Key::EncoderNote), TextStyle::CAP).color(paint.fg_2())].spacing(6);
-    let switches = switches(app, media, form, lossless_possible);
+    let lossless = lossless_row(app, form, lossless_possible);
     let line = container(Space::new().width(Fill).height(1)).style(move |_| container::Style {
         background: Some(Background::Color(paint.line())),
         ..container::Style::default()
@@ -265,7 +240,7 @@ fn form<'a>(app: &'a App, media: &'a Media, form: &'a ExportForm) -> Element<'a,
         top,
         labelled(app.t(Key::Quality), cards.into()),
         labelled(app.t(Key::Codec), codec.into()),
-        column![line, switches],
+        column![line, lossless],
         actions,
     ]
     .spacing(16);

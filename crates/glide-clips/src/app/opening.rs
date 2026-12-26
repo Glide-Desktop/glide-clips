@@ -6,7 +6,7 @@ use glide_video::player::{Options, Player};
 use glide_video::surface::Surface;
 use iced::Task;
 
-use super::{App, Media, Message, Mode, later, player_subtitle, read_by_app, sidecar, uri_of};
+use super::{App, Exporting, Media, Message, Mode, later, player_subtitle, read_by_app, sidecar, uri_of};
 use crate::memory;
 
 const PREVIEW_WIDTH: u32 = 352;
@@ -15,13 +15,12 @@ const PREVIEW_WIDTH: u32 = 352;
 pub struct Reopen {
     pub subtitle: Option<String>,
     pub keep_pitch: bool,
-    pub resume: Option<Duration>,
-    pub rate: f64,
+    pub rate: Option<f64>,
 }
 
 impl Default for Reopen {
     fn default() -> Self {
-        Self { subtitle: None, keep_pitch: true, resume: None, rate: 1.0 }
+        Self { subtitle: None, keep_pitch: true, rate: None }
     }
 }
 
@@ -38,11 +37,8 @@ impl App {
 
     fn recalled(&self, path: Option<&Path>, reopen: &Reopen) -> Option<memory::Entry> {
         let mut remembered = path.and_then(|path| self.memory.get(path).cloned());
-        if let Some(resume) = reopen.resume {
-            let entry = remembered.get_or_insert_with(memory::Entry::default);
-            entry.position = resume.as_secs_f64();
-            entry.duration = f64::MAX;
-            entry.rate = Some(reopen.rate);
+        if reopen.rate.is_some() {
+            remembered.get_or_insert_with(memory::Entry::default).rate = reopen.rate;
         }
         remembered
     }
@@ -53,7 +49,6 @@ impl App {
             old.player = None;
             old.grabber = None;
             old.grabbers.clear();
-            old.strip_grabbers.clear();
         }
         if self.handles.is_none() && self.surface.is_none() {
             return false;
@@ -77,7 +72,9 @@ impl App {
         self.generation += 1;
         self.track += 1;
         self.mode = Mode::Play;
-        self.exporting = None;
+        if !matches!(self.exporting, Some(Exporting::Running { .. })) {
+            self.exporting = None;
+        }
         self.ocr = None;
         self.inspector = false;
         let generation = self.generation;
@@ -121,7 +118,9 @@ impl App {
         } else {
             (None, None)
         };
+        let art = path.as_deref().and_then(crate::thumbs::cached).filter(|art| art.is_file());
         let mut media = Media::new(uri.clone(), path, generation);
+        media.art = art.map(|art| uri_of(&art));
         media.player = player;
         media.rate = remembered.as_ref().and_then(|entry| entry.rate).unwrap_or(1.0);
         media.keep_pitch = reopen.keep_pitch;
@@ -148,7 +147,7 @@ impl App {
         let probe = uri;
         tasks.push(later(
             move || glide_video::info::discover(&probe, Duration::from_secs(15)).map_err(|err| format!("{err:?}")),
-            Message::Loaded,
+            move |found| Message::Loaded(generation, found),
         ));
         self.publish();
         Task::batch(tasks)
@@ -196,6 +195,8 @@ impl App {
         media.feed = feed;
         media.position = at;
         media.cue = None;
+        media.seeking = None;
+        media.next_seek = None;
         match Player::open(&uri, &options) {
             Ok(player) => {
                 let events = player.events();
@@ -219,9 +220,7 @@ impl App {
         media.clip = next;
         media.position = following.start;
         if following.from == media.loaded {
-            if let Some(player) = &media.player {
-                player.seek(following.start, true);
-            }
+            media.seek(following.start, true);
             self.orient();
         } else {
             self.switch_to(following.from, following.start, true);

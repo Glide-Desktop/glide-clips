@@ -114,12 +114,8 @@ impl App {
 
     fn reopen(&self) -> Option<(String, Option<PathBuf>, crate::app::Reopen)> {
         let media = self.media.as_ref()?;
-        let reopen = crate::app::Reopen {
-            subtitle: media.suburi.clone(),
-            keep_pitch: media.keep_pitch,
-            resume: Some(media.position),
-            rate: media.rate,
-        };
+        let reopen =
+            crate::app::Reopen { subtitle: media.suburi.clone(), keep_pitch: media.keep_pitch, rate: Some(media.rate) };
         Some((media.uri.clone(), media.path.clone(), reopen))
     }
 
@@ -173,6 +169,8 @@ impl App {
                 media.feed = generation;
                 media.loaded = crate::timeline::MAIN;
                 media.handoff = None;
+                media.seeking = None;
+                media.next_seek = None;
                 media.player = Some(player);
                 media.playback = Playback::Stopped;
                 media.playing_since_open = false;

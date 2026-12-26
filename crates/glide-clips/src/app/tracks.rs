@@ -1,29 +1,32 @@
 use glide_video::media::TrackKind;
 
-use super::{App, SIDECAR};
+use super::{App, Media, SIDECAR};
+
+impl Media {
+    pub(crate) fn select_in_player(&self) {
+        let ids: Vec<String> = self.selected.iter().filter(|id| id.as_str() != SIDECAR).cloned().collect();
+        if let Some(player) = self.player.as_ref().filter(|_| self.loaded == crate::timeline::MAIN) {
+            player.select(&ids);
+        }
+    }
+}
 
 impl App {
     pub(crate) fn select_text(&mut self, pick: Option<String>) {
         let Some(media) = &mut self.media else { return };
-        let ids = media.tracks.selection(&media.selected, TrackKind::Text, pick.as_deref());
+        media.selected = media.tracks.selection(&media.selected, TrackKind::Text, pick.as_deref());
         media.sidecar_on = pick.as_deref() == Some(SIDECAR);
         media.cue = None;
         if pick.is_some() {
             media.text_track = pick;
         }
-        let for_player: Vec<String> = ids.iter().filter(|id| id.as_str() != SIDECAR).cloned().collect();
-        media.selected.clone_from(&ids);
-        if let Some(player) = media.player.as_ref().filter(|_| media.loaded == crate::timeline::MAIN) {
-            player.select(&for_player);
-        }
+        media.select_in_player();
     }
 
     pub(crate) fn select_audio(&mut self, pick: &str) {
         let Some(media) = &mut self.media else { return };
-        let ids = media.tracks.selection(&media.selected, TrackKind::Audio, Some(pick));
-        if let Some(player) = media.player.as_ref().filter(|_| media.loaded == crate::timeline::MAIN) {
-            player.select(&ids);
-        }
+        media.selected = media.tracks.selection(&media.selected, TrackKind::Audio, Some(pick));
+        media.select_in_player();
     }
 
     pub(crate) fn cycle(&mut self, kind: TrackKind) {

@@ -55,6 +55,33 @@ pub fn fixture(name: &str, seconds: u32, chapters: &[(u64, &str)]) -> PathBuf {
         let mux = pipeline.by_name("mux").unwrap();
         mux.dynamic_cast_ref::<gst::TocSetter>().unwrap().set_toc(Some(&toc));
     }
+    write_out(&pipeline);
+    path
+}
+
+pub fn wide_fixture(name: &str, seconds: u32, sound: u32) -> PathBuf {
+    glide_video::init().unwrap();
+    let path = scratch(name);
+    let frames = seconds * 25;
+    let sound = if sound == 0 {
+        String::new()
+    } else {
+        let samples = sound * 48_000 / 960;
+        format!(
+            "audiotestsrc num-buffers={samples} samplesperbuffer=960 ! audio/x-raw,rate=48000,channels=2 ! \
+             audioconvert ! opusenc ! mux."
+        )
+    };
+    let description = format!(
+        "videotestsrc num-buffers={frames} ! video/x-raw,width=1280,height=720,framerate=25/1 ! \
+         x264enc speed-preset=ultrafast key-int-max=25 ! h264parse ! matroskamux name=mux ! filesink location={} {sound}",
+        path.display()
+    );
+    write_out(&gst::parse::launch(&description).unwrap().downcast::<gst::Pipeline>().unwrap());
+    path
+}
+
+fn write_out(pipeline: &gst::Pipeline) {
     pipeline.set_state(gst::State::Playing).unwrap();
     let bus = pipeline.bus().unwrap();
     let message = bus
@@ -62,5 +89,4 @@ pub fn fixture(name: &str, seconds: u32, chapters: &[(u64, &str)]) -> PathBuf {
         .expect("fixture finished");
     assert!(matches!(message.view(), gst::MessageView::Eos(_)), "fixture failed: {message:?}");
     pipeline.set_state(gst::State::Null).unwrap();
-    path
 }

@@ -121,13 +121,26 @@ pub(super) fn preroll(pipeline: &gst::Pipeline, linked: &AtomicUsize, expect: us
     }
 }
 
-pub(super) fn wait_eos(pipeline: &gst::Pipeline, cancel: &AtomicBool, mut tick: impl FnMut()) -> Result<(), String> {
+pub(super) fn failure(pipeline: &gst::Pipeline) -> Result<(), String> {
+    match pipeline.bus().and_then(|bus| bus.pop_filtered(&[gst::MessageType::Error])) {
+        Some(message) => match message.view() {
+            gst::MessageView::Error(err) => Err(format!("{} ({:?})", err.error(), err.debug())),
+            _ => Ok(()),
+        },
+        None => Ok(()),
+    }
+}
+
+pub(super) fn wait_eos(
+    pipeline: &gst::Pipeline, output: Option<&gst::Pipeline>, cancel: &AtomicBool, mut tick: impl FnMut(),
+) -> Result<(), String> {
     let bus = pipeline.bus().ok_or("no bus")?;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
         tick();
+        output.map_or(Ok(()), failure)?;
         let Some(message) = bus.timed_pop(gst::ClockTime::from_mseconds(200)) else { continue };
         match message.view() {
             gst::MessageView::Eos(_) => return Ok(()),

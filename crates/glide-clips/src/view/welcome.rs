@@ -10,6 +10,7 @@ use iced::{Alignment, Background, Border, Color, Element, Fill, Padding, Shadow,
 use crate::app::{App, Message, Recent};
 use crate::i18n::{self, Key};
 use crate::icons::Icon;
+use crate::memory;
 
 const CARD_GAP: f32 = 20.0;
 const SIDE: f32 = 120.0;
@@ -112,7 +113,7 @@ fn card<'a>(app: &'a App, recent: &'a Recent, width: f32) -> Element<'a, Message
     let meta = format!(
         "{} · {}",
         i18n::left(app.lang, recent.entry.left()),
-        i18n::when(app.lang, recent.entry.opened, crate::memory::now())
+        i18n::when(app.lang, memory::local(recent.entry.opened), memory::local(memory::now()))
     );
     let content = column![
         lifted,

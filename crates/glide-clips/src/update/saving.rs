@@ -36,7 +36,7 @@ impl App {
 
     pub(super) fn export_open(&mut self) -> Task<Message> {
         let Some(media) = &self.media else { return Task::none() };
-        if media.path.is_none() || media.live {
+        if media.path.is_none() || media.live || matches!(self.exporting, Some(Exporting::Running { .. })) {
             return Task::none();
         }
         self.set_playing(false);
@@ -56,11 +56,11 @@ impl App {
         let folder = user_dir("XDG_VIDEOS_DIR", "Videos").unwrap_or_else(|| PathBuf::from("/tmp"));
         self.exporting = Some(Exporting::Form(ExportForm {
             name,
+            videos: folder.clone(),
             folder,
             quality,
             codec: export::Codec::H264,
             lossless: false,
-            hdr: false,
         }));
         Task::none()
     }
@@ -86,13 +86,26 @@ impl App {
         job.output = export::unique(&form.folder, &name, export::extension(&job));
         let file = job.output.file_name().map_or_else(String::new, |file| file.to_string_lossy().into_owned());
         let (handle, receiver) = export::spawn(job);
-        self.exporting =
-            Some(Exporting::Running { handle, progress: 0.0, started: Instant::now(), hardware: false, name: file });
+        self.generation += 1;
+        let id = self.generation;
+        self.exporting = Some(Exporting::Running {
+            id,
+            handle,
+            progress: 0.0,
+            started: Instant::now(),
+            hardware: false,
+            name: file,
+        });
         self.dock.progress(Some(0.0));
-        Task::run(receiver, Message::ExportProgress)
+        Task::run(receiver, move |progress| Message::ExportProgress(id, progress))
     }
 
-    pub(super) fn export_progress(&mut self, progress: Progress, shell: &mut Shell<Message>) -> Task<Message> {
+    pub(super) fn export_progress(
+        &mut self, job: u64, progress: Progress, shell: &mut Shell<Message>,
+    ) -> Task<Message> {
+        if !matches!(&self.exporting, Some(Exporting::Running { id, .. }) if *id == job) {
+            return Task::none();
+        }
         match progress {
             Progress::Fraction(fraction) => {
                 if let Some(Exporting::Running { progress, .. }) = &mut self.exporting {

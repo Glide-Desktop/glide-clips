@@ -10,6 +10,8 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use futures_channel::mpsc::{UnboundedReceiver, unbounded};
 
@@ -33,11 +35,26 @@ pub enum Progress {
 
 pub struct Handle {
     cancel: Arc<AtomicBool>,
+    output: PathBuf,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Handle {
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn stop(self, limit: Duration) {
+        self.cancel();
+        let Some(thread) = self.thread else { return };
+        let deadline = Instant::now() + limit;
+        while !thread.is_finished() {
+            if Instant::now() >= deadline {
+                let _ = std::fs::remove_file(&self.output);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -47,6 +64,7 @@ pub fn spawn(job: Job) -> (Handle, UnboundedReceiver<Progress>) {
     let (sender, receiver) = unbounded();
     let flag = cancel.clone();
     let refused = sender.clone();
+    let target = job.output.clone();
     let spawned = std::thread::Builder::new().name("glide-video-export".into()).spawn(move || {
         let output = job.output.clone();
         let outcome = if job.lossless { remux(&job, &flag, &sender) } else { transcode(&job, &flag, &sender) };
@@ -63,9 +81,9 @@ pub fn spawn(job: Job) -> (Handle, UnboundedReceiver<Progress>) {
         };
         let _ = sender.unbounded_send(last);
     });
-    if let Err(err) = spawned {
+    if let Err(err) = &spawned {
         tracing::warn!("could not start the export: {err}");
         let _ = refused.unbounded_send(Progress::Failed(err.to_string()));
     }
-    (Handle { cancel }, receiver)
+    (Handle { cancel, output: target, thread: spawned.ok() }, receiver)
 }

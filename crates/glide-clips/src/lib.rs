@@ -13,7 +13,7 @@ mod update;
 pub mod view;
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use glide_sdk::glide_theme::Appearance;
 use glide_sdk::{Paint, Shell};
@@ -81,7 +81,8 @@ impl glide_sdk::App for App {
             generation: 0,
             track: 0,
             accent,
-            ticks: 0,
+            tick: None,
+            saved_at: Instant::now(),
             export_done_at: None,
             dock: glide_sdk::system::Dock::new(APP_ID),
             clipboard: None,
@@ -89,6 +90,7 @@ impl glide_sdk::App for App {
             hovered_clip: None,
             queued: Vec::new(),
             pip: false,
+            on_top: false,
             aspect_sent: None,
             blur_sent: None,
             open_in_trim,
@@ -111,10 +113,14 @@ impl glide_sdk::App for App {
 
     fn update(&mut self, message: Message, shell: &mut Shell<Message>) -> Task<Message> {
         let had = self.media.is_some();
+        let (ticked, announce) = (matches!(message, Message::Tick), !matches!(message, Message::Volume(_)));
+        self.track_pointer(shell.pointer());
+        self.follow();
         let task = self.dispatch(message, shell);
         if had != self.media.is_some() {
             self.shell_paint(shell);
         }
+        self.settle(ticked, announce);
         self.sync_blur();
         let mut tasks = vec![task];
         tasks.append(&mut self.queued);
@@ -133,10 +139,8 @@ impl glide_sdk::App for App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let busy = self.media.is_some() || matches!(self.exporting, Some(app::Exporting::Done(_)));
-        let cues = self.media.as_ref().is_some_and(|media| media.sidecar_on && media.playing());
-        let every = Duration::from_millis(if cues { 100 } else { 250 });
-        if busy { iced::time::every(every).map(|_| Message::Tick) } else { Subscription::none() }
+        self.tick
+            .map_or_else(Subscription::none, |(from, after)| iced::time::every(after).with(from).map(|_| Message::Tick))
     }
 
     fn close_requested(&mut self, shell: &mut Shell<Message>) -> Task<Message> {

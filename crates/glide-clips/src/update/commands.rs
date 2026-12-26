@@ -51,7 +51,7 @@ impl App {
                 };
             }
             Command::Delete => return self.dispatch(Message::RemoveClip, shell),
-            Command::CopyFrame => return self.copy_frame(shell),
+            Command::CopyFrame => return self.copy_frame(),
             Command::TextOnFrame => return self.text_on_frame(),
             Command::RotateLeft => return self.dispatch(Message::TurnClip(false), shell),
         }

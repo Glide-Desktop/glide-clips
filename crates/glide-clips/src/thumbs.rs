@@ -2,6 +2,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
+use glide_video::info::Info;
+
 pub const SIDE: u32 = 320;
 
 fn fnv(bytes: impl IntoIterator<Item = u8>) -> u64 {
@@ -28,7 +30,7 @@ pub fn cached(path: &Path) -> Option<PathBuf> {
 }
 
 #[must_use]
-pub fn make(path: &Path) -> Option<PathBuf> {
+pub fn make(path: &Path, known: Option<Info>) -> Option<PathBuf> {
     let output = cached(path)?;
     if output.is_file() {
         return Some(output);
@@ -39,18 +41,18 @@ pub fn make(path: &Path) -> Option<PathBuf> {
     }
     std::fs::create_dir_all(output.parent()?).ok()?;
     let uri = glide_video::gstreamer::glib::filename_to_uri(path, None).ok()?.to_string();
-    let info = glide_video::info::discover(&uri, Duration::from_secs(10)).ok();
-    let size = info.as_ref().and_then(|info| info.video.as_ref()).map(|video| (video.width, video.height));
+    let info = match known {
+        Some(info) => info,
+        None => glide_video::info::discover(&uri, Duration::from_secs(10)).ok()?,
+    };
+    let size = info.video.as_ref().map(|video| (video.width, video.height));
     let Some((width, height)) = size.filter(|(width, height)| *width > 0 && *height > 0) else {
         let _ = std::fs::write(&failed, b"");
         return None;
     };
     let narrow = if width >= height { SIDE } else { (SIDE * width / height).max(2) & !1 };
-    let at = info.and_then(|info| info.duration).map_or(Duration::from_secs(1), |length| length.mul_f32(0.1));
-    let Some(frame) = glide_video::frames::still(&uri, at, narrow) else {
-        let _ = std::fs::write(&failed, b"");
-        return None;
-    };
+    let at = info.duration.map_or(Duration::from_secs(1), |length| length.mul_f32(0.1));
+    let frame = glide_video::frames::still(&uri, at, narrow)?;
     let image = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)?;
     let partial = output.with_extension(format!("{}.part.png", std::process::id()));
     if image.save_with_format(&partial, image::ImageFormat::Png).is_ok() && std::fs::rename(&partial, &output).is_ok() {

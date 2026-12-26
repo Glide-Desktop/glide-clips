@@ -38,11 +38,11 @@ impl App {
         match change {
             Trim::Start(value) => {
                 self.mode = Mode::Trim { start: value, end, head: head.max(value) };
-                self.seek_timeline(length.mul_f32(value), false);
+                self.drag_to(length.mul_f32(value), false);
             }
             Trim::End(value) => {
                 self.mode = Mode::Trim { start, end: value, head: head.min(value) };
-                self.seek_timeline(length.mul_f32(value), false);
+                self.drag_to(length.mul_f32(value), false);
             }
             Trim::Playhead(value) => {
                 self.mode = Mode::Trim { start, end, head: value };

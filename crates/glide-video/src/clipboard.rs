@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
+use std::ops::ControlFlow;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use glide_app::menubar::Handles;
@@ -11,7 +11,7 @@ use wayland_client::protocol::{
     wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_keyboard, wl_pointer, wl_registry,
     wl_seat,
 };
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 
 pub const PNG: &str = "image/png";
 
@@ -97,45 +97,72 @@ wayland_client::delegate_noop!(State: ignore wl_seat::WlSeat);
 wayland_client::delegate_noop!(State: ignore wl_data_device_manager::WlDataDeviceManager);
 wayland_client::delegate_noop!(State: ignore wl_data_offer::WlDataOffer);
 
-pub struct Clipboard {
-    sender: mpsc::Sender<Vec<u8>>,
+#[derive(Default)]
+struct Desk {
+    waiting: Option<Vec<u8>>,
     wake: Option<UnixStream>,
+}
+
+type Shared = Arc<Mutex<Desk>>;
+
+fn lock(desk: &Shared) -> std::sync::MutexGuard<'_, Desk> {
+    desk.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub struct Clipboard {
+    display: usize,
+    desk: Shared,
 }
 
 impl Clipboard {
     #[must_use]
     pub fn new(handles: Handles) -> Self {
-        let (sender, receiver) = mpsc::channel();
-        let display = handles.display();
-        let (wake, woken) = match UnixStream::pair().and_then(|(wake, woken)| {
+        Self { display: handles.display(), desk: Shared::default() }
+    }
+
+    pub fn offer_png(&self, png: Vec<u8>) {
+        let mut desk = lock(&self.desk);
+        desk.waiting = Some(png);
+        if let Some(wake) = &mut desk.wake {
+            let _ = wake.write(&[1]);
+            return;
+        }
+        let woken = match UnixStream::pair().and_then(|(wake, woken)| {
             woken.set_nonblocking(true)?;
             wake.set_nonblocking(true)?;
             Ok((wake, woken))
         }) {
-            Ok(pair) => pair,
+            Ok((wake, woken)) => {
+                desk.wake = Some(wake);
+                woken
+            }
             Err(err) => {
                 tracing::warn!("could not start the clipboard helper: {err}");
-                return Self { sender, wake: None };
+                return;
             }
         };
+        let (display, shared) = (self.display, self.desk.clone());
         let spawned = std::thread::Builder::new().name("glide-video-clipboard".into()).spawn(move || {
-            if let Err(err) = run(display, &receiver, &woken) {
+            if let Err(err) = run(display, &shared, &woken) {
                 tracing::debug!("the clipboard helper stopped: {err}");
+                lock(&shared).wake = None;
             }
         });
         if let Err(err) = spawned {
             tracing::warn!("could not start the clipboard helper: {err}");
+            desk.wake = None;
         }
-        Self { sender, wake: Some(wake) }
     }
+}
 
-    pub fn offer_png(&self, png: Vec<u8>) {
-        if self.sender.send(png).is_ok()
-            && let Some(mut wake) = self.wake.as_ref()
-        {
-            let _ = wake.write(&[1]);
-        }
+fn next_offer(desk: &Shared, offering: bool) -> ControlFlow<(), Option<Vec<u8>>> {
+    let mut desk = lock(desk);
+    let png = desk.waiting.take();
+    if png.is_none() && !offering {
+        desk.wake = None;
+        return ControlFlow::Break(());
     }
+    ControlFlow::Continue(png)
 }
 
 fn drain(mut woken: &UnixStream) {
@@ -143,7 +170,19 @@ fn drain(mut woken: &UnixStream) {
     while woken.read(&mut scratch).is_ok_and(|read| read > 0) {}
 }
 
-fn run(display: usize, commands: &Receiver<Vec<u8>>, woken: &UnixStream) -> Result<(), String> {
+fn learn_serial(seat: &wl_seat::WlSeat, queue: &mut EventQueue<State>, state: &mut State) -> Result<(), String> {
+    let qh = queue.handle();
+    let pointer = seat.get_pointer(&qh, ());
+    let keyboard = seat.get_keyboard(&qh, ());
+    let known = queue.roundtrip(state).map_err(|err| err.to_string());
+    if seat.version() >= 3 {
+        pointer.release();
+        keyboard.release();
+    }
+    known.map(drop)
+}
+
+fn run(display: usize, desk: &Shared, woken: &UnixStream) -> Result<(), String> {
     if display == 0 {
         return Err("no display".into());
     }
@@ -157,14 +196,25 @@ fn run(display: usize, commands: &Receiver<Vec<u8>>, woken: &UnixStream) -> Resu
     let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=5, ()).map_err(|err| err.to_string())?;
     let manager: wl_data_device_manager::WlDataDeviceManager =
         globals.bind(&qh, 1..=3, ()).map_err(|err| err.to_string())?;
-    let _pointer = seat.get_pointer(&qh, ());
-    let _keyboard = seat.get_keyboard(&qh, ());
     let device = manager.get_data_device(&seat, &qh, ());
     let mut state = State { serial: 0, payload: Arc::new(Mutex::new(Vec::new())), source: None };
-    queue.roundtrip(&mut state).map_err(|err| err.to_string())?;
-    loop {
+    while let ControlFlow::Continue(png) = next_offer(desk, state.source.is_some()) {
+        if let Some(png) = png {
+            learn_serial(&seat, &mut queue, &mut state)?;
+            *state.payload.lock().unwrap_or_else(PoisonError::into_inner) = png;
+            if let Some(old) = state.source.take() {
+                old.destroy();
+            }
+            let source = manager.create_data_source(&qh, ());
+            source.offer(PNG.into());
+            device.set_selection(Some(&source), state.serial);
+            state.source = Some(source);
+        }
         queue.dispatch_pending(&mut state).map_err(|err| err.to_string())?;
         queue.flush().map_err(|err| err.to_string())?;
+        if state.source.is_none() {
+            continue;
+        }
         if let Some(guard) = queue.prepare_read() {
             let waiting = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
             let mut fds = [waiting(guard.connection_fd().as_raw_fd()), waiting(woken.as_raw_fd())];
@@ -175,28 +225,35 @@ fn run(display: usize, commands: &Receiver<Vec<u8>>, woken: &UnixStream) -> Resu
             }
         }
         drain(woken);
-        loop {
-            match commands.try_recv() {
-                Ok(png) => {
-                    *state.payload.lock().unwrap_or_else(PoisonError::into_inner) = png;
-                    if let Some(old) = state.source.take() {
-                        old.destroy();
-                    }
-                    let source = manager.create_data_source(&qh, ());
-                    source.offer(PNG.into());
-                    device.set_selection(Some(&source), state.serial);
-                    state.source = Some(source);
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
-            }
-        }
+        queue.dispatch_pending(&mut state).map_err(|err| err.to_string())?;
     }
+    if device.version() >= 2 {
+        device.release();
+    }
+    if seat.version() >= 5 {
+        seat.release();
+    }
+    queue.flush().map_err(|err| err.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_helper_ends_only_when_nothing_waits_and_nothing_is_offered() {
+        let (wake, _woken) = UnixStream::pair().expect("a socket pair");
+        let desk = Arc::new(Mutex::new(Desk { waiting: Some(vec![1]), wake: Some(wake) }));
+        assert_eq!(next_offer(&desk, false), ControlFlow::Continue(Some(vec![1])));
+        assert_eq!(
+            next_offer(&desk, true),
+            ControlFlow::Continue(None),
+            "the offered picture is still on the clipboard"
+        );
+        assert!(lock(&desk).wake.is_some());
+        assert_eq!(next_offer(&desk, false), ControlFlow::Break(()));
+        assert!(lock(&desk).wake.is_none(), "the next copy starts a new helper");
+    }
 
     #[test]
     fn wake_bytes_are_drained_without_blocking_and_a_closed_end_reads_as_done() {

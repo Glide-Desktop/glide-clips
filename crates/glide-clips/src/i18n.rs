@@ -124,8 +124,6 @@ glide_sdk::catalogue! {
     SpanSeconds => "{n} s", "{n} с";
     SpanMinutes => "{n} min", "{n} хв";
     SpanHours => "{h} h {m} min", "{h} год {m} хв";
-    KeepHdr => "Keep HDR", "Зберегти HDR";
-    KeepHdrNote => "HEVC and AV1 only; H.264 turns the colours into SDR", "Лише для HEVC і AV1; у H.264 кольори перетворяться на SDR";
     Estimate => "About {size} · about {time}", "Приблизно {size} · близько {time}";
     ExportButton => "Export", "Експортувати";
     Exporting => "Exporting «{name}»", "Експорт «{name}»";

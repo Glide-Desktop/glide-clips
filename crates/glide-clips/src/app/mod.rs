@@ -37,6 +37,8 @@ pub use subtitles::{SIDECAR, player_subtitle, read_by_app, read_sidecar, sidecar
 
 pub const IDLE: Duration = Duration::from_secs(2);
 pub const STRIP: usize = 12;
+pub const FRAMES_KEPT: usize = 48;
+pub const SEEK_PATIENCE: Duration = Duration::from_secs(2);
 const STRIP_WIDTH: u32 = 160;
 pub const BUCKETS: u32 = 400;
 pub const CHAPTER_TAG: u64 = 1 << 40;
@@ -60,15 +62,15 @@ pub enum Ocr {
 pub struct ExportForm {
     pub name: String,
     pub folder: PathBuf,
+    pub videos: PathBuf,
     pub quality: Quality,
     pub codec: Codec,
     pub lossless: bool,
-    pub hdr: bool,
 }
 
 pub enum Exporting {
     Form(ExportForm),
-    Running { handle: export::Handle, progress: f64, started: Instant, hardware: bool, name: String },
+    Running { id: u64, handle: export::Handle, progress: f64, started: Instant, hardware: bool, name: String },
     Done(PathBuf),
 }
 
@@ -102,7 +104,8 @@ pub struct App {
     pub generation: u64,
     pub track: u64,
     pub accent: Accent,
-    pub ticks: u32,
+    pub tick: Option<(Instant, Duration)>,
+    pub saved_at: Instant,
     pub export_done_at: Option<Instant>,
     pub dock: glide_sdk::system::Dock,
     pub clipboard: Option<glide_video::clipboard::Clipboard>,
@@ -110,6 +113,7 @@ pub struct App {
     pub hovered_clip: Option<usize>,
     pub queued: Vec<Task<Message>>,
     pub pip: bool,
+    pub on_top: bool,
     pub aspect_sent: Option<(u32, u32)>,
     pub blur_sent: Option<Vec<window_traits::Region>>,
     pub open_in_trim: bool,
@@ -199,21 +203,37 @@ impl App {
             .collect();
         media.strip = vec![None; STRIP];
         media.frames.clear();
+        media.frame_order.clear();
         media.grabbers.clear();
-        media.strip_grabbers.clear();
         let generation = media.generation;
         let mut tasks = Vec::new();
         for from in media.timeline.sources() {
-            let times: Vec<Duration> =
-                places.iter().filter(|(source, _)| *source == from).map(|(_, time)| *time).collect();
-            if times.is_empty() {
+            let wanted: Vec<(u64, Duration)> = places
+                .iter()
+                .filter(|(source, _)| *source == from)
+                .map(|(source, time)| (*source as u64, *time))
+                .collect();
+            if wanted.is_empty() {
                 continue;
             }
             let (grabber, results) = Grabber::spawn(media.timeline.uri(from, &media.uri), STRIP_WIDTH);
-            grabber.request(from as u64, times, false);
-            media.strip_grabbers.push(grabber);
+            grabber.request(wanted, false);
             tasks.push(Task::run(results, move |frame| Message::Strip(generation, frame)));
         }
         Task::batch(tasks)
+    }
+
+    pub(crate) fn request_chapters(&mut self) {
+        let Some(media) = self.media.as_ref().filter(|media| media.path.is_some()) else { return };
+        let wanted = media
+            .chapters
+            .iter()
+            .enumerate()
+            .map(|(index, chapter)| (CHAPTER_TAG + index as u64, chapter.start + Duration::from_secs(2)))
+            .collect();
+        let generation = media.generation;
+        let (grabber, results) = Grabber::spawn(&media.uri, STRIP_WIDTH);
+        grabber.request(wanted, false);
+        self.queued.push(Task::run(results, move |frame| Message::Frame(generation, frame)));
     }
 }

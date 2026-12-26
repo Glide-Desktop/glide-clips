@@ -50,6 +50,21 @@ pub fn sidecar_track(suburi: Option<&str>) -> glide_video::media::Track {
     }
 }
 
+fn decode(bytes: &[u8]) -> String {
+    let lossy = String::from_utf8_lossy(bytes);
+    let broken = lossy.matches(char::REPLACEMENT_CHARACTER).count();
+    let read = lossy.chars().filter(|letter| !letter.is_ascii()).count() - broken;
+    let from = match bytes {
+        [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..] => "UTF-16",
+        _ if broken > read => "WINDOWS-1251",
+        _ => return lossy.into_owned(),
+    };
+    glide_video::gstreamer::glib::convert(bytes, "UTF-8", from)
+        .ok()
+        .and_then(|(text, _)| String::from_utf8(text.to_vec()).ok())
+        .unwrap_or_else(|| lossy.into_owned())
+}
+
 #[must_use]
 pub fn read_sidecar(uri: &str) -> Vec<glide_video::media::Line> {
     let Some(path) = glide_sdk::chooser::uri_path(uri) else { return Vec::new() };
@@ -57,7 +72,7 @@ pub fn read_sidecar(uri: &str) -> Vec<glide_video::media::Line> {
     if bytes.len() > 16 * 1024 * 1024 {
         return Vec::new();
     }
-    let text = String::from_utf8_lossy(&bytes);
+    let text = decode(&bytes);
     if sidecar_kind(uri) == Some("ASS") {
         glide_video::media::ass_script(&text)
     } else {
@@ -76,11 +91,12 @@ pub fn sidecar(path: &Path, lang: Lang) -> Option<PathBuf> {
         .map(|entry| entry.path())
         .filter_map(|candidate| {
             let name = candidate.file_name()?.to_string_lossy().into_owned();
-            let extension = candidate.extension()?.to_string_lossy().to_ascii_lowercase();
+            let written = candidate.extension()?.to_string_lossy();
+            let extension = written.to_ascii_lowercase();
             if !matches!(extension.as_str(), "srt" | "ass" | "ssa" | "vtt" | "sub") {
                 return None;
             }
-            let middle = name.strip_prefix(&stem)?.strip_suffix(&format!(".{extension}"))?.to_string();
+            let middle = name.strip_prefix(&stem)?.strip_suffix(&format!(".{written}"))?.to_string();
             let rank = match middle.trim_start_matches('.') {
                 "" => 1,
                 tag => wanted
@@ -114,5 +130,32 @@ impl App {
         if wanted {
             self.select_text(Some(SIDECAR.to_string()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subtitles_in_older_encodings_are_readable() {
+        let text = "Дивись, туман — і ґанок";
+        let glib_convert = |to| glide_video::gstreamer::glib::convert(text.as_bytes(), to, "UTF-8").unwrap().0.to_vec();
+        assert_eq!(decode(text.as_bytes()), text);
+        assert_eq!(decode(&glib_convert("WINDOWS-1251")), text);
+        assert_eq!(decode(&glib_convert("UTF-16")), text);
+        let mut damaged = text.as_bytes().to_vec();
+        damaged.push(0xFF);
+        assert_eq!(decode(&damaged), format!("{text}\u{fffd}"), "one bad byte does not change the encoding");
+    }
+
+    #[test]
+    fn a_sidecar_is_found_whatever_the_case_of_its_extension() {
+        let folder = std::env::temp_dir().join(format!("glide-clips-sidecar-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Film.uk.SRT"), "x").unwrap();
+        std::fs::write(folder.join("Filmed.srt"), "x").unwrap();
+        assert_eq!(sidecar(&folder.join("Film.mkv"), Lang::Uk), Some(folder.join("Film.uk.SRT")));
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

@@ -1,6 +1,6 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
@@ -9,7 +9,9 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app::{AppSink, AppSrc};
 
-use super::elements::{Halt, PadKind, discard, first_of, make, pad_kind, parser, preroll, video_encoder, wait_eos};
+use super::elements::{
+    Halt, PadKind, discard, failure, first_of, make, pad_kind, parser, preroll, video_encoder, wait_eos,
+};
 use super::{AUDIO_KBPS, Job, Progress, Quality, Segment, Transform, target_size};
 
 struct Encoder {
@@ -102,19 +104,20 @@ fn retime(sample: &gst::Sample, offset: gst::ClockTime) -> Option<gst::Buffer> {
     Some(copy)
 }
 
-fn silence(audio: &AppSrc, cancel: &AtomicBool, from: gst::ClockTime, length: gst::ClockTime) {
-    let chunk = gst::ClockTime::from_mseconds(100);
-    let mut at = gst::ClockTime::ZERO;
-    while at < length && !cancel.load(Ordering::Relaxed) {
-        let span = chunk.min(length - at);
+fn silence(audio: &AppSrc, mut at: gst::ClockTime, end: gst::ClockTime) {
+    while at < end {
+        let span = gst::ClockTime::from_mseconds(100).min(end - at);
         let frames = span.nseconds() * 48_000 / 1_000_000_000;
+        if frames == 0 {
+            return;
+        }
         let Ok(mut buffer) = gst::Buffer::with_size(frames as usize * 4) else { return };
         {
             let writable = buffer.get_mut().expect("fresh buffer");
             if let Ok(mut map) = writable.map_writable() {
                 map.as_mut_slice().fill(0);
             }
-            writable.set_pts(from + at);
+            writable.set_pts(at);
             writable.set_duration(span);
         }
         if audio.push_buffer(buffer).is_err() {
@@ -150,7 +153,7 @@ pub(super) fn transcode(job: &Job, cancel: &AtomicBool, sender: &UnboundedSender
         let _ = video.end_of_stream();
     }
     let _ = encoder.audio.end_of_stream();
-    wait_eos(&encoder.pipeline, cancel, || {})
+    wait_eos(&encoder.pipeline, None, cancel, || {})
 }
 
 fn video_chain((width, height): (u32, u32), fps: gst::Fraction, transform: Transform) -> Option<Vec<gst::Element>> {
@@ -191,11 +194,24 @@ fn audio_chain() -> Option<Vec<gst::Element>> {
     .collect()
 }
 
-fn pushing(target: AppSrc, offset: gst::ClockTime) -> gstreamer_app::AppSinkCallbacks {
+fn pushing(
+    target: AppSrc, offset: gst::ClockTime, silence_until: Option<gst::ClockTime>, started: Arc<AtomicBool>,
+) -> gstreamer_app::AppSinkCallbacks {
+    let reached = Arc::new(AtomicU64::new(offset.nseconds()));
+    let (last, filled) = (reached.clone(), target.clone());
     gstreamer_app::AppSinkCallbacks::builder()
+        .eos(move |_| {
+            if let Some(end) = silence_until.filter(|_| started.load(Ordering::SeqCst)) {
+                let from = last.fetch_max(end.nseconds(), Ordering::Relaxed);
+                silence(&filled, gst::ClockTime::from_nseconds(from), end);
+            }
+        })
         .new_sample(move |sink| {
             let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
             if let Some(buffer) = retime(&sample, offset) {
+                let end =
+                    buffer.pts().map_or(0, |pts| (pts + buffer.duration().unwrap_or(gst::ClockTime::ZERO)).nseconds());
+                reached.fetch_max(end, Ordering::Relaxed);
                 target.push_buffer(buffer).map_err(|_| gst::FlowError::Flushing)?;
             }
             Ok(gst::FlowSuccess::Ok)
@@ -223,31 +239,33 @@ fn decode_into(pass: &Pass<'_>, cancel: &AtomicBool, sender: &UnboundedSender<Pr
         .map_err(|err| err.to_string())?;
     pipeline.add(&source).map_err(|err| err.to_string())?;
     let audio_seen = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
     let linked = Arc::new(AtomicUsize::new(0));
     let video_target = encoder.video.clone();
     let audio_target = encoder.audio.clone();
     let transform = segment.transform;
+    let length = segment.length();
+    let until = offset + gst::ClockTime::from_nseconds(length.as_nanos() as u64);
     let weak = pipeline.downgrade();
     let seen = audio_seen.clone();
+    let running = started.clone();
     let counter = linked.clone();
     source.connect_pad_added(move |_, pad| {
         let Some(pipeline) = weak.upgrade() else { return };
         let sink = AppSink::builder().sync(false).build();
-        let picked = match pad_kind(pad) {
+        let kind = pad_kind(pad);
+        let picked = match kind {
             PadKind::Video => size
                 .zip(video_target.clone())
                 .and_then(|(size, target)| video_chain(size, fps, transform).map(|chain| (chain, target))),
-            PadKind::Audio => {
-                seen.store(true, Ordering::Relaxed);
-                audio_chain().map(|chain| (chain, audio_target.clone()))
-            }
+            PadKind::Audio => audio_chain().map(|chain| (chain, audio_target.clone())),
             PadKind::Other => None,
         };
         let Some((chain, target)) = picked else {
             discard(&pipeline, pad);
             return;
         };
-        sink.set_callbacks(pushing(target, offset));
+        sink.set_callbacks(pushing(target, offset, (kind == PadKind::Audio).then_some(until), running.clone()));
         let mut all: Vec<&gst::Element> = chain.iter().collect();
         all.push(sink.upcast_ref());
         if pipeline.add_many(all.iter().copied()).is_err() || gst::Element::link_many(all.iter().copied()).is_err() {
@@ -259,6 +277,9 @@ fn decode_into(pass: &Pass<'_>, cancel: &AtomicBool, sender: &UnboundedSender<Pr
         if let Some(input) = chain.first().and_then(|first| first.static_pad("sink"))
             && pad.link(&input).is_ok()
         {
+            if kind == PadKind::Audio {
+                seen.store(true, Ordering::SeqCst);
+            }
             counter.fetch_add(1, Ordering::SeqCst);
         }
     });
@@ -267,23 +288,36 @@ fn decode_into(pass: &Pass<'_>, cancel: &AtomicBool, sender: &UnboundedSender<Pr
     preroll(&pipeline, &linked, expect)?;
     let start = gst::ClockTime::from_nseconds(segment.start.as_nanos() as u64);
     let end = gst::ClockTime::from_nseconds(segment.end.as_nanos() as u64);
+    started.store(true, Ordering::SeqCst);
     pipeline
         .seek(1.0, gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, gst::SeekType::Set, start, gst::SeekType::Set, end)
         .map_err(|err| err.to_string())?;
     let _ = pipeline.state(gst::ClockTime::from_seconds(10));
     pipeline.set_state(gst::State::Playing).map_err(|err| err.to_string())?;
-    let length = segment.length();
     let done_before = Duration::from_nanos(offset.nseconds());
-    let outcome = wait_eos(&pipeline, cancel, || {
+    let tick = || {
         let at = pipeline
             .query_position::<gst::ClockTime>()
             .map_or(Duration::ZERO, |at| Duration::from_nanos(at.nseconds()).saturating_sub(segment.start).min(length));
         let fraction = (done_before + at).as_secs_f64() / total.as_secs_f64().max(0.001);
         let _ = sender.unbounded_send(Progress::Fraction(fraction.clamp(0.0, 1.0)));
+    };
+    let silent = !audio_seen.load(Ordering::SeqCst);
+    let outcome = std::thread::scope(|scope| {
+        let filler = silent.then(|| scope.spawn(|| silence(&encoder.audio, offset, until)));
+        let mut outcome = wait_eos(&pipeline, Some(&encoder.pipeline), cancel, tick);
+        while outcome.is_ok()
+            && !cancel.load(Ordering::Relaxed)
+            && filler.as_ref().is_some_and(|filler| !filler.is_finished())
+        {
+            std::thread::sleep(Duration::from_millis(20));
+            outcome = failure(&encoder.pipeline);
+        }
+        if outcome.is_err() || cancel.load(Ordering::Relaxed) {
+            let _ = encoder.pipeline.set_state(gst::State::Null);
+        }
+        outcome
     });
     let _ = pipeline.set_state(gst::State::Null);
-    if !audio_seen.load(Ordering::Relaxed) {
-        silence(&encoder.audio, cancel, offset, gst::ClockTime::from_nseconds(length.as_nanos() as u64));
-    }
     outcome
 }

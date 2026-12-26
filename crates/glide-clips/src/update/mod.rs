@@ -10,11 +10,10 @@ mod tests;
 mod ticking;
 mod trimming;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use glide_sdk::Shell;
 use glide_sdk::window::Action;
-use glide_video::export;
 use glide_video::window_traits;
 use iced::Task;
 
@@ -22,6 +21,8 @@ use crate::app::{App, Exporting, Message, Mode};
 use crate::i18n::Key;
 
 pub use opening::user_dir;
+
+const EXPORT_STOP: Duration = Duration::from_secs(1);
 
 impl App {
     #[allow(clippy::too_many_lines)] // One arm per message; each arm is a short hand-off
@@ -46,7 +47,7 @@ impl App {
             Message::AddressCancel => self.address = None,
             Message::Player(generation, event) => return self.on_player(generation, event),
             Message::Info(generation, info) => return self.on_info(generation, info),
-            Message::Loaded(result) => return self.on_loaded(result),
+            Message::Loaded(generation, result) => return self.on_loaded(generation, result),
             Message::Frame(generation, frame) => self.frame_ready(generation, frame),
             Message::Strip(generation, frame) => self.strip_ready(generation, frame),
             Message::Tick => return self.tick(shell),
@@ -68,7 +69,7 @@ impl App {
             Message::Volume(volume) => self.set_volume(f64::from(volume)),
             Message::ToggleMute => self.toggle_mute(),
             Message::Seek(fraction) => return self.seek_fraction(fraction),
-            Message::SeekReleased => self.publish(),
+            Message::SeekReleased => self.seek_released(),
             Message::Hover(bucket) => return self.hover(bucket),
             Message::ToggleRemaining => self.remaining = !self.remaining,
             Message::Window(action) => shell.window_action(action),
@@ -143,16 +144,10 @@ impl App {
             Message::ExportOpen => return self.export_open(),
             Message::ExportName(name) => self.edit_form(|form| form.name = name),
             Message::ExportQuality(quality) => self.edit_form(|form| form.quality = quality),
-            Message::ExportCodec(codec) => self.edit_form(|form| {
-                form.codec = codec;
-                if codec == export::Codec::H264 {
-                    form.hdr = false;
-                }
-            }),
+            Message::ExportCodec(codec) => self.edit_form(|form| form.codec = codec),
             Message::ExportLossless(on) => self.edit_form(|form| form.lossless = on),
-            Message::ExportHdr(on) => self.edit_form(|form| form.hdr = on && form.codec != export::Codec::H264),
             Message::ExportStart => return self.export_start(),
-            Message::ExportProgress(progress) => return self.export_progress(progress, shell),
+            Message::ExportProgress(id, progress) => return self.export_progress(id, progress, shell),
             Message::ExportCancel => self.export_cancel(),
             Message::ExportDismiss => self.exporting = None,
             Message::OpenSaved => {
@@ -167,7 +162,8 @@ impl App {
             }
             Message::Inspector(open) => self.inspector = open,
             Message::CopyInspector => return self.copy_inspector(shell),
-            Message::CopyFrame => return self.copy_frame(shell),
+            Message::CopyFrame => return self.copy_frame(),
+            Message::FrameCopied(png) => self.frame_copied(png, shell),
             Message::SaveFrame => return self.save_frame(),
             Message::FrameSaved(saved) => {
                 if saved.is_some() {
@@ -221,8 +217,9 @@ impl App {
     }
 
     pub(crate) fn quit(&mut self, shell: &mut Shell<Message>) -> Task<Message> {
-        if let Some(Exporting::Running { handle, .. }) = &self.exporting {
-            handle.cancel();
+        if let Some(Exporting::Running { handle, .. }) = self.exporting.take() {
+            self.dock.progress(None);
+            handle.stop(EXPORT_STOP);
         }
         self.close_media();
         shell.exit();

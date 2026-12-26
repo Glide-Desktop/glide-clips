@@ -151,8 +151,10 @@ pub fn audio<'a>(app: &'a App, media: &'a Media) -> Element<'a, Message> {
         .into()
 }
 
+pub const WAVE_BARS: usize = 96;
+
 fn waveform(media: &Media) -> Element<'_, Message> {
-    let bars = 96;
+    let bars = WAVE_BARS;
     let played = (media.fraction() * bars as f32) as usize;
     let seed = media.title.bytes().fold(7u32, |hash, byte| hash.wrapping_mul(31).wrapping_add(u32::from(byte)));
     let line = (0..bars).fold(row![].spacing(2).align_y(Alignment::Center), |line, index| {

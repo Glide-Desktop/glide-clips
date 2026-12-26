@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use glide_video::media::Failure;
 use glide_video::player::Player;
 
-use super::{App, uri_of};
+use super::App;
 use crate::i18n::Key;
 
 impl App {
@@ -26,12 +26,7 @@ impl App {
                     .or_else(|| media.info.as_ref().and_then(|info| info.artist.clone()))
                     .unwrap_or_default(),
                 album: media.info.as_ref().and_then(|info| info.album.clone()).unwrap_or_default(),
-                art: media
-                    .path
-                    .as_deref()
-                    .and_then(crate::thumbs::cached)
-                    .filter(|art| art.is_file())
-                    .map(|art| uri_of(&art)),
+                art: media.art.clone(),
                 length: media.duration.filter(|_| !media.live),
                 position: media.position,
                 rate: media.rate,
@@ -54,6 +49,7 @@ impl App {
         if play && media.failure.as_ref().is_some_and(|failure| !matches!(failure, Failure::Missing { .. })) {
             return;
         }
+        let pausing = !play && media.playing();
         let edited = media.timeline.edited();
         let restart = play
             && if edited {
@@ -77,9 +73,23 @@ impl App {
         }
         self.chrome.moved = Instant::now();
         self.chrome.shown = true;
+        if pausing {
+            self.remember();
+        }
     }
 
     pub(crate) fn seek_timeline(&mut self, at: Duration, accurate: bool) {
+        self.drag_to(at, accurate);
+        self.tell_seeked();
+    }
+
+    pub(crate) fn tell_seeked(&self) {
+        if let (Some(server), Some(media)) = (&self.mpris, &self.media) {
+            server.seeked(media.position);
+        }
+    }
+
+    pub(crate) fn drag_to(&mut self, at: Duration, accurate: bool) {
         let Some(media) = &mut self.media else { return };
         let (index, source) = if media.timeline.edited() {
             match media.timeline.locate(at) {
@@ -94,15 +104,10 @@ impl App {
         media.position = source;
         media.cue = None;
         if from == media.loaded {
-            if let Some(player) = &media.player {
-                player.seek(source, accurate);
-            }
+            media.seek(source, accurate);
         } else {
             let play = media.playing() || media.handoff.is_some_and(|(_, play)| play);
             self.switch_to(from, source, play);
-        }
-        if let Some(server) = &self.mpris {
-            server.seeked(source);
         }
     }
 

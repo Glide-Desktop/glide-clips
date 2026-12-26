@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
+use glide_video::info::Info;
 use glide_video::media::TrackKind;
 use iced::Task;
 use iced::widget::image::Handle;
 
-use super::{App, Message, later};
+use super::{App, Message, SIDECAR, later};
 use crate::memory;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -15,9 +17,9 @@ pub struct Recent {
     pub cover: Option<Handle>,
 }
 
-pub(crate) fn make_cover(path: PathBuf) -> Task<Message> {
+pub(crate) fn make_cover(path: PathBuf, known: Option<Info>) -> Task<Message> {
     let key = path.clone();
-    later(move || crate::thumbs::make(&path), move |made| Message::Cover(key.clone(), made))
+    later(move || crate::thumbs::make(&path, known), move |made| Message::Cover(key.clone(), made))
 }
 
 impl App {
@@ -34,12 +36,13 @@ impl App {
             .recents
             .iter()
             .filter(|recent| recent.cover.is_none())
-            .map(|recent| make_cover(recent.path.clone()))
+            .map(|recent| make_cover(recent.path.clone(), None))
             .collect::<Vec<_>>();
         Task::batch(tasks)
     }
 
     pub(crate) fn remember(&mut self) {
+        self.saved_at = Instant::now();
         let Some(media) = &self.media else { return };
         let Some(path) = &media.path else { return };
         if media.live || media.duration.is_none() {
@@ -52,7 +55,7 @@ impl App {
         let text = media
             .selected_of(TrackKind::Text)
             .and_then(|id| media.tracks.get(id))
-            .map(|track| track.language.clone().unwrap_or_else(|| track.id.clone()));
+            .map(|track| track.language.clone().filter(|_| track.id != SIDECAR).unwrap_or_else(|| track.id.clone()));
         let entry = self.memory.entry(path);
         if media.loaded == crate::timeline::MAIN {
             entry.position = media.position.as_secs_f64();

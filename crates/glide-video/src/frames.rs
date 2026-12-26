@@ -15,10 +15,11 @@ pub struct Frame {
     pub rgba: Vec<u8>,
 }
 
+const IDLE: Duration = Duration::from_secs(30);
+
 #[derive(Debug)]
 struct Request {
-    tag: u64,
-    times: Vec<Duration>,
+    frames: Vec<(u64, Duration)>,
     accurate: bool,
 }
 
@@ -43,8 +44,8 @@ impl Grabber {
         (Self { sender }, receiver)
     }
 
-    pub fn request(&self, tag: u64, times: Vec<Duration>, accurate: bool) {
-        let _ = self.sender.send(Request { tag, times, accurate });
+    pub fn request(&self, frames: Vec<(u64, Duration)>, accurate: bool) {
+        let _ = self.sender.send(Request { frames, accurate });
     }
 }
 
@@ -62,9 +63,9 @@ fn build(uri: &str, width: u32) -> Result<(gst::Element, AppSink), String> {
         .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
         .build();
     let sink = AppSink::builder().caps(&caps).sync(false).max_buffers(1).drop(true).build();
-    bin.add_many([&convert, &scale, sink.upcast_ref()]).map_err(|err| err.to_string())?;
-    gst::Element::link_many([&convert, &scale, sink.upcast_ref()]).map_err(|err| err.to_string())?;
-    let pad = convert.static_pad("sink").ok_or("no sink pad")?;
+    bin.add_many([&scale, &convert, sink.upcast_ref()]).map_err(|err| err.to_string())?;
+    gst::Element::link_many([&scale, &convert, sink.upcast_ref()]).map_err(|err| err.to_string())?;
+    let pad = scale.static_pad("sink").ok_or("no sink pad")?;
     bin.add_pad(&gst::GhostPad::with_target(&pad).map_err(|err| err.to_string())?).map_err(|err| err.to_string())?;
     playbin.set_property("video-sink", &bin);
     Ok((playbin, sink))
@@ -106,25 +107,38 @@ fn pack(data: &[u8], width: u32, height: u32, stride: i32) -> Option<Vec<u8>> {
 }
 
 fn run(uri: &str, width: u32, requests: &Receiver<Request>, results: &UnboundedSender<Frame>) -> Result<(), String> {
+    while let Ok(request) = requests.recv() {
+        serve(uri, width, request, requests, results)?;
+        if results.is_closed() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn serve(
+    uri: &str, width: u32, mut request: Request, requests: &Receiver<Request>, results: &UnboundedSender<Frame>,
+) -> Result<(), String> {
     let (playbin, sink) = build(uri, width)?;
     if playbin.set_state(gst::State::Paused).is_err() || !settle(&playbin) {
         let _ = playbin.set_state(gst::State::Null);
         return Err("the file did not preroll".into());
     }
-    while let Ok(mut request) = requests.recv() {
+    loop {
         while let Ok(newer) = requests.try_recv() {
             request = newer;
         }
-        for at in request.times {
+        for (tag, at) in request.frames {
             if results.is_closed() {
                 break;
             }
             if let Some((width, height, rgba)) = grab(&playbin, &sink, at, request.accurate) {
-                let _ = results.unbounded_send(Frame { tag: request.tag, at, width, height, rgba });
+                let _ = results.unbounded_send(Frame { tag, at, width, height, rgba });
             }
         }
-        if results.is_closed() {
-            break;
+        match requests.recv_timeout(IDLE) {
+            Ok(next) if !results.is_closed() => request = next,
+            _ => break,
         }
     }
     let _ = playbin.set_state(gst::State::Null);

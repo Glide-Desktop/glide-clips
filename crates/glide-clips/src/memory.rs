@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 pub const RESUME_TAIL: Duration = Duration::from_mins(2);
 pub const RESUME_HEAD: Duration = Duration::from_secs(5);
 pub const RECENT: usize = 4;
+pub const KEPT: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "kebab-case")]
@@ -26,8 +27,8 @@ pub struct Entry {
 impl Entry {
     #[must_use]
     pub fn resume(&self) -> Option<Duration> {
-        let (at, length) =
-            (Duration::from_secs_f64(self.position.max(0.0)), Duration::from_secs_f64(self.duration.max(0.0)));
+        let at = Duration::try_from_secs_f64(self.position.max(0.0)).ok()?;
+        let length = Duration::try_from_secs_f64(self.duration.max(0.0)).ok()?;
         (at > RESUME_HEAD && length > at + RESUME_TAIL).then_some(at)
     }
 
@@ -38,7 +39,7 @@ impl Entry {
 
     #[must_use]
     pub fn left(&self) -> Duration {
-        Duration::from_secs_f64((self.duration - self.position).max(0.0))
+        Duration::try_from_secs_f64((self.duration - self.position).max(0.0)).unwrap_or_default()
     }
 }
 
@@ -58,6 +59,13 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
 
+#[must_use]
+pub fn local(at: u64) -> u64 {
+    let offset = glide_video::gstreamer::glib::DateTime::from_unix_local(at as i64)
+        .map_or(0, |time| time.utc_offset().as_seconds());
+    at.saturating_add_signed(offset)
+}
+
 impl Memory {
     #[must_use]
     pub fn load() -> Self {
@@ -75,21 +83,25 @@ impl Memory {
     }
 
     pub fn entry(&mut self, file: &Path) -> &mut Entry {
-        self.files.entry(file.to_string_lossy().into_owned()).or_default()
+        let key = file.to_string_lossy().into_owned();
+        if !self.files.contains_key(&key) && self.files.len() >= KEPT {
+            let mut opened: Vec<u64> = self.files.values().map(|entry| entry.opened).collect();
+            opened.sort_unstable_by_key(|at| std::cmp::Reverse(*at));
+            let oldest = opened[KEPT - 1];
+            self.files.retain(|_, entry| entry.opened > oldest);
+        }
+        self.files.entry(key).or_default()
     }
 
     #[must_use]
     pub fn recent(&self, count: usize, exists: impl Fn(&Path) -> bool) -> Vec<(PathBuf, Entry)> {
-        let mut all: Vec<(PathBuf, Entry)> = self
-            .files
-            .iter()
-            .filter(|(_, entry)| entry.resume().is_some())
+        let mut all: Vec<(&String, &Entry)> = self.files.iter().filter(|(_, entry)| entry.resume().is_some()).collect();
+        all.sort_by_key(|(_, entry)| std::cmp::Reverse(entry.opened));
+        all.into_iter()
             .map(|(path, entry)| (PathBuf::from(path), entry.clone()))
             .filter(|(path, _)| exists(path))
-            .collect();
-        all.sort_by_key(|(_, entry)| std::cmp::Reverse(entry.opened));
-        all.truncate(count);
-        all
+            .take(count)
+            .collect()
     }
 
     pub fn forget(&mut self) {
@@ -152,6 +164,25 @@ mod tests {
         assert_eq!(entry(3.0, 5400.0, 0).resume(), None);
         assert_eq!(entry(5300.0, 5400.0, 0).resume(), None);
         assert_eq!(entry(30.0, 0.0, 0).resume(), None);
+        for broken in [f64::MAX, f64::INFINITY, f64::NAN] {
+            assert_eq!(entry(30.0, broken, 0).resume(), None);
+            assert_eq!(entry(0.0, broken, 0).left(), Duration::ZERO);
+        }
+    }
+
+    #[test]
+    fn only_the_newest_files_are_kept() {
+        let mut memory = Memory::default();
+        for index in 0..KEPT + 30 {
+            memory.files.insert(format!("/{index}.mkv"), entry(600.0, 3600.0, index as u64));
+        }
+        memory.entry(Path::new("/229.mkv")).opened = 500;
+        assert_eq!(memory.files.len(), KEPT + 30, "a known file removes nothing");
+        memory.entry(Path::new("/new.mkv")).opened = 501;
+        assert_eq!(memory.files.len(), KEPT);
+        assert!(memory.get(Path::new("/229.mkv")).is_some() && memory.get(Path::new("/new.mkv")).is_some());
+        assert!(memory.get(Path::new("/30.mkv")).is_none());
+        assert!(memory.get(Path::new("/31.mkv")).is_some());
     }
 
     #[test]
@@ -164,6 +195,12 @@ mod tests {
         let recent = memory.recent(4, |path| path != Path::new("/gone.mkv"));
         let names: Vec<_> = recent.iter().map(|(path, _)| path.to_string_lossy().into_owned()).collect();
         assert_eq!(names, vec!["/b.mkv", "/a.mkv"]);
+        let asked = std::cell::Cell::new(0);
+        let _ = memory.recent(1, |_| {
+            asked.set(asked.get() + 1);
+            true
+        });
+        assert_eq!(asked.get(), 1, "only the files that are shown are looked up");
     }
 
     #[test]

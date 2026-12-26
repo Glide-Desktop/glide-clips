@@ -10,12 +10,6 @@ use iced::widget::image::Handle;
 use crate::app::{App, Message};
 use crate::memory;
 
-fn request_chapters(grabber: &frames::Grabber, chapters: &[glide_video::media::Chapter]) {
-    for (index, chapter) in chapters.iter().enumerate() {
-        grabber.request(crate::app::CHAPTER_TAG + index as u64, vec![chapter.start + Duration::from_secs(2)], false);
-    }
-}
-
 fn rgba_handle(frame: frames::Frame) -> Handle {
     Handle::from_rgba(frame.width, frame.height, frame.rgba)
 }
@@ -26,7 +20,7 @@ impl App {
             if frame.tag >= crate::app::CHAPTER_TAG {
                 media.chapter_frames.insert((frame.tag - crate::app::CHAPTER_TAG) as usize, rgba_handle(frame));
             } else {
-                media.frames.insert(frame.tag as u32, rgba_handle(frame));
+                media.keep_frame(frame.tag as u32, rgba_handle(frame));
             }
         }
     }
@@ -47,16 +41,22 @@ impl App {
     }
 
     pub(super) fn cover_ready(&mut self, path: &Path, made: Option<PathBuf>) {
-        if let Some(made) = made
-            && let Some(recent) = self.recents.iter_mut().find(|recent| recent.path == path)
-        {
+        let Some(made) = made else { return };
+        if let Some(media) = self.media.as_mut().filter(|media| media.path.as_deref() == Some(path)) {
+            media.art = Some(crate::app::uri_of(&made));
+        }
+        if let Some(recent) = self.recents.iter_mut().find(|recent| recent.path == path) {
             recent.cover = Some(Handle::from_path(made));
         }
     }
 
-    pub(super) fn on_loaded(&mut self, result: Result<glide_video::info::Info, String>) -> Task<Message> {
+    pub(super) fn on_loaded(
+        &mut self, generation: u64, result: Result<glide_video::info::Info, String>,
+    ) -> Task<Message> {
+        if self.media.as_ref().is_none_or(|media| media.generation != generation) {
+            return Task::none();
+        }
         if let Ok(info) = result {
-            let generation = self.generation;
             let info_task = self.on_info(generation, Some(Box::new(info)));
             if self.open_in_trim {
                 let strip = self.open_trim();
@@ -89,11 +89,12 @@ impl App {
         {
             let rate = media.rate;
             let restore = if media.loaded == crate::timeline::MAIN { media.restore.take() } else { None };
+            if let Some(ids) = restore.filter(|ids| !ids.is_empty()) {
+                media.selected = ids;
+                media.select_in_player();
+            }
+            media.seek(at, true);
             if let Some(player) = &mut media.player {
-                if let Some(ids) = restore.filter(|ids| !ids.is_empty()) {
-                    player.select(&ids);
-                }
-                player.seek(at, true);
                 if (rate - 1.0).abs() > f64::EPSILON {
                     player.set_rate(rate);
                 }
@@ -111,11 +112,11 @@ impl App {
             media.playing_since_open = true;
             let resume = media.remembered.as_ref().and_then(memory::Entry::resume);
             let rate = media.rate;
+            if let Some(at) = resume {
+                media.seek(at, false);
+                media.position = at;
+            }
             if let Some(player) = &mut media.player {
-                if let Some(at) = resume {
-                    player.seek(at, false);
-                    media.position = at;
-                }
                 player.play();
                 if (rate - 1.0).abs() > f64::EPSILON {
                     player.set_rate(rate);
@@ -129,6 +130,14 @@ impl App {
         let Some(media) = self.media.as_mut().filter(|media| media.feed == feed) else {
             return Task::none();
         };
+        if event == Event::SeekDone {
+            media.seek_done();
+            self.follow();
+            return Task::none();
+        }
+        if event == Event::Eos && media.in_flight() {
+            return Task::none();
+        }
         if media.loaded != crate::timeline::MAIN {
             return self.on_other_source(event);
         }
@@ -185,11 +194,9 @@ impl App {
                 self.chrome.shown = true;
             }
             Event::Chapters(chapters) => {
-                if !chapters.is_empty() {
-                    if let Some(grabber) = &media.grabber {
-                        request_chapters(grabber, &chapters);
-                    }
+                if !chapters.is_empty() && chapters != media.chapters {
                     media.chapters = chapters;
+                    self.request_chapters();
                 }
             }
             Event::Tracks(tracks) => self.on_tracks(tracks),
@@ -226,7 +233,8 @@ impl App {
 
     fn on_selected(&mut self, ids: Vec<String>) {
         let Some(media) = &mut self.media else { return };
-        let first = media.selected.is_empty();
+        let first = !media.tracks_restored && !ids.is_empty();
+        media.tracks_restored |= first;
         media.selected = ids;
         if media.sidecar_on {
             let before = media.selected.len();
@@ -282,19 +290,20 @@ impl App {
                 media.timeline = crate::timeline::Timeline::whole(duration);
             }
         }
-        if media.chapters.is_empty() && !info.chapters.is_empty() {
+        let chaptered = media.chapters.is_empty() && !info.chapters.is_empty();
+        if chaptered {
             media.chapters.clone_from(&info.chapters);
-            if let Some(grabber) = &media.grabber {
-                request_chapters(grabber, &info.chapters);
-            }
         }
-        media.info = Some(*info);
+        media.info = Some((*info).clone());
         let cover = media.path.clone();
+        if chaptered {
+            self.request_chapters();
+        }
         self.place();
         self.sync_aspect();
         let trim_task = if self.open_in_trim { self.open_trim() } else { Task::none() };
         let cover_task = match cover {
-            Some(path) => crate::app::make_cover(path),
+            Some(path) => crate::app::make_cover(path, Some(*info)),
             None => Task::none(),
         };
         Task::batch([trim_task, cover_task])

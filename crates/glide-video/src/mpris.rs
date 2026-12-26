@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use glide_bus::Connection;
@@ -188,14 +188,36 @@ impl Root {
     }
 }
 
+struct Shared {
+    state: State,
+    at: Instant,
+}
+
+impl Shared {
+    fn place(&mut self, position: Duration) {
+        self.state.position = position;
+        self.at = Instant::now();
+    }
+
+    fn position(&self) -> i64 {
+        let from = self.state.position.as_micros() as i64;
+        if self.state.status != Some(Playback::Playing) {
+            return from;
+        }
+        let moved = self.at.elapsed().as_micros() as f64 * shown_rate(self.state.rate);
+        let length = self.state.length.map_or(i64::MAX, |length| length.as_micros() as i64);
+        from.saturating_add(moved as i64).clamp(0, length.max(from))
+    }
+}
+
 struct Player {
-    state: Arc<Mutex<State>>,
+    state: Arc<Mutex<Shared>>,
     commands: UnboundedSender<Command>,
 }
 
 impl Player {
     fn read(&self) -> State {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).state.clone()
     }
 
     fn send(&self, command: Command) {
@@ -263,7 +285,7 @@ impl Player {
 
     #[zbus(property)]
     fn position(&self) -> i64 {
-        self.read().position.as_micros() as i64
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).position()
     }
 
     #[zbus(property)]
@@ -313,7 +335,7 @@ enum Note {
 }
 
 pub struct Server {
-    state: Arc<Mutex<State>>,
+    state: Arc<Mutex<Shared>>,
     last: State,
     notes: mpsc::Sender<Note>,
 }
@@ -327,7 +349,7 @@ impl Server {
         builder: Builder<'_>, identity: &str, desktop: &str,
     ) -> Result<(Self, UnboundedReceiver<Command>), String> {
         let (commands, receiver) = unbounded();
-        let state = Arc::new(Mutex::new(State::default()));
+        let state = Arc::new(Mutex::new(Shared { state: State::default(), at: Instant::now() }));
         let root = Root { identity: identity.into(), desktop: desktop.into(), commands: commands.clone() };
         let player = Player { state: state.clone(), commands };
         let connection = builder
@@ -349,7 +371,7 @@ impl Server {
     }
 
     pub fn update(&mut self, state: State) {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).position = state.position;
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).place(state.position);
         let mut compare = state.clone();
         compare.position = self.last.position;
         if compare == self.last {
@@ -360,17 +382,20 @@ impl Server {
     }
 
     pub fn seeked(&self, position: Duration) {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).position = position;
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).place(position);
         let _ = self.notes.send(Note::Seeked(position));
     }
 }
 
-fn announce(connection: &Connection, shared: &Mutex<State>, inbox: &mpsc::Receiver<Note>) {
+fn announce(connection: &Connection, shared: &Mutex<Shared>, inbox: &mpsc::Receiver<Note>) {
     for note in inbox {
         match note {
             Note::State(state) => {
-                let before =
-                    std::mem::replace(&mut *shared.lock().unwrap_or_else(PoisonError::into_inner), state.clone());
+                let before = {
+                    let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    let position = shared.state.position;
+                    std::mem::replace(&mut shared.state, State { position, ..state.clone() })
+                };
                 let properties: HashMap<&str, Variant<'_>> = changes(&before, &state).into_iter().collect();
                 if properties.is_empty() {
                     continue;
@@ -457,6 +482,21 @@ mod tests {
         assert_eq!(first, Some(Command::PlayPause));
         assert_eq!(second, Some(Command::SeekBy(-10_000_000)));
         assert_eq!(length, 5_400_000_000);
+    }
+
+    #[test]
+    fn the_position_runs_on_between_updates_only_while_playing() {
+        let at = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
+        let position = Duration::from_mins(1);
+        let mut shared = Shared { state: State { position, rate: 1.5, ..playing() }, at };
+        assert!((75_000_000..76_000_000).contains(&shared.position()), "{}", shared.position());
+        shared.state.rate = -10.0;
+        assert_eq!(shared.position(), 0);
+        shared.state.length = Some(position);
+        shared.state.rate = 1.0;
+        assert_eq!(shared.position(), 60_000_000);
+        shared.state = State { status: Some(Playback::Paused), position, ..playing() };
+        assert_eq!(shared.position(), 60_000_000);
     }
 
     #[test]

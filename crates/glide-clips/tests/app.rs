@@ -104,6 +104,7 @@ fn a_video_opens_plays_and_is_edited_through_the_whole_app() {
     harness.message(Message::SidecarLines(generation, lines));
 
     pump(harness, |app| app.media.as_ref().is_some_and(|media| media.playback == Playback::Playing));
+    assert!(harness.app().tick.is_some_and(|(_, after)| after <= Duration::from_millis(250)), "the controls run");
     let media = harness.app().media.as_ref().unwrap();
     assert_eq!(media.title, "Карпати.mkv");
     assert_eq!(media.chapters.len(), 2, "chapters come from the container");
@@ -113,7 +114,14 @@ fn a_video_opens_plays_and_is_edited_through_the_whole_app() {
 
     harness.message(Message::TogglePlay);
     pump(harness, |app| app.media.as_ref().is_some_and(|media| media.playback == Playback::Paused));
+    pump(harness, |app| app.media.as_ref().is_some_and(|media| !media.in_flight()));
+    assert!(harness.app().tick.is_none(), "a paused film wakes nothing");
+    harness.message(Message::Seek(0.1));
+    harness.message(Message::Seek(0.3));
     harness.message(Message::Seek(0.5));
+    let media = harness.app().media.as_ref().unwrap();
+    assert!(media.in_flight() && media.next_seek.is_some(), "a drag keeps one seek running and one waiting");
+    pump(harness, |app| app.media.as_ref().is_some_and(|media| !media.in_flight() && media.next_seek.is_none()));
     pump(harness, |app| app.media.as_ref().is_some_and(|media| (media.at().as_secs_f64() - 3.0).abs() < 0.6));
     assert_eq!(harness.app().media.as_ref().unwrap().chapter(), Some(1));
 
@@ -181,8 +189,7 @@ fn a_video_opens_plays_and_is_edited_through_the_whole_app() {
     harness.message(Message::Command(glide_clips::keys::Command::Escape));
     assert!(!harness.app().pip, "Esc returns the picture to the window");
     harness.message(Message::ToggleOnTop);
-    assert!(harness.app().media.as_ref().unwrap().on_top);
-    harness.message(Message::ToggleOnTop);
+    assert!(harness.app().on_top);
 
     styled_script_next_to_the_video(harness, &root);
     closing_remembers(harness, &root);
@@ -249,6 +256,8 @@ fn styled_script_next_to_the_video(harness: &mut Harness<App>, root: &Path) {
     )
     .unwrap();
     harness.message(Message::OpenPath(styled));
+    assert!(harness.app().on_top, "staying on top belongs to the window, not to the file");
+    harness.message(Message::ToggleOnTop);
     let media = harness.app().media.as_ref().unwrap();
     assert!(media.suburi.as_deref().is_some_and(|uri| uri.ends_with(".uk.ass")));
     let generation = media.generation;
@@ -312,8 +321,14 @@ fn opening_in_trim_mode_via_args_or_reopen_transitions_on_loaded() {
     let info = glide_video::info::discover(&harness.app().media.as_ref().unwrap().uri, Duration::from_secs(10))
         .expect("video info discovers");
 
+    let generation = |harness: &Harness<App>| harness.app().media.as_ref().unwrap().generation;
     harness.app_mut().open_in_trim = true;
-    harness.message(Message::Loaded(Ok(info.clone())));
+    harness.message(Message::Loaded(generation(harness) - 1, Ok(info.clone())));
+    assert!(harness.app().open_in_trim, "details of the file before are not taken for this one");
+    assert!(harness.app().media.as_ref().unwrap().info.is_none());
+    harness.app_mut().generation += 1;
+    harness.message(Message::Loaded(generation(harness), Ok(info.clone())));
+    assert!(harness.app().media.as_ref().unwrap().info.is_some(), "a reload in between loses nothing");
     assert_eq!(harness.app().mode, Mode::Trim { start: 0.0, end: 1.0, head: 0.0 });
     assert!(!harness.app().open_in_trim);
 
@@ -325,7 +340,7 @@ fn opening_in_trim_mode_via_args_or_reopen_transitions_on_loaded() {
         token: String::new(),
     }));
     assert!(harness.app().open_in_trim);
-    harness.message(Message::Loaded(Ok(info.clone())));
+    harness.message(Message::Loaded(generation(harness), Ok(info.clone())));
     assert_eq!(harness.app().mode, Mode::Trim { start: 0.0, end: 1.0, head: 0.0 });
     assert!(!harness.app().open_in_trim);
 
@@ -337,7 +352,42 @@ fn opening_in_trim_mode_via_args_or_reopen_transitions_on_loaded() {
         token: String::new(),
     }));
     assert!(harness.app().open_in_trim);
-    harness.message(Message::Loaded(Ok(info)));
+    harness.message(Message::Loaded(generation(harness), Ok(info)));
     assert_eq!(harness.app().mode, Mode::Trim { start: 0.0, end: 1.0, head: 0.0 });
     assert!(!harness.app().open_in_trim);
+    restores_the_remembered_sound(harness);
+}
+
+fn restores_the_remembered_sound(harness: &mut Harness<App>) {
+    use glide_video::media::{Track, Tracks};
+    use glide_video::player::Event;
+    let track = |id: &str, kind: TrackKind, language: Option<&str>| Track {
+        id: id.into(),
+        kind,
+        language: language.map(Into::into),
+        title: None,
+        codec: None,
+        channels: None,
+        format: None,
+        external: false,
+    };
+    let mut tracks = Tracks::default();
+    tracks.push(track("picture", TrackKind::Video, None));
+    tracks.push(track("english", TrackKind::Audio, Some("en")));
+    tracks.push(track("ukrainian", TrackKind::Audio, Some("uk")));
+    let media = harness.app_mut().media.as_mut().unwrap();
+    let feed = media.feed;
+    media.player = None;
+    media.remembered = Some(glide_clips::memory::Entry {
+        audio: Some("uk".into()),
+        subtitles: Some(false),
+        ..glide_clips::memory::Entry::default()
+    });
+    harness.message(Message::Player(feed, Event::Tracks(tracks)));
+    harness.message(Message::Player(feed, Event::Selected(vec!["picture".into(), "english".into()])));
+    let media = harness.app().media.as_ref().unwrap();
+    assert_eq!(media.selected_of(TrackKind::Audio), Some("ukrainian"));
+    harness.message(Message::Player(feed, Event::Selected(vec!["picture".into(), "english".into()])));
+    let media = harness.app().media.as_ref().unwrap();
+    assert_eq!(media.selected_of(TrackKind::Audio), Some("english"), "a later choice is not overridden");
 }

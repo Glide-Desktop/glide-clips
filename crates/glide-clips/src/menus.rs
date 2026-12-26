@@ -164,8 +164,11 @@ pub fn tracks(app: &App) -> Vec<Item<Message>> {
     );
     for (index, track) in media.tracks.of(TrackKind::Text).enumerate() {
         let (glyph, detail) = if track.external {
-            let name =
-                media.suburi.as_deref().and_then(|uri| uri.rsplit('/').next()).map(|name| name.replace("%20", " "));
+            let name = media
+                .suburi
+                .as_deref()
+                .and_then(glide_sdk::chooser::uri_path)
+                .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()));
             (
                 Icon::File,
                 name.map_or_else(
@@ -311,7 +314,7 @@ pub fn more(app: &App) -> Vec<Item<Message>> {
     vec![
         Item::heading(app.t(Key::View)),
         icon(Item::action(app.t(Key::PictureInPicture), Message::Pip), Icon::Pip).shortcut("Ctrl+Shift+P"),
-        icon(Item::action(app.t(Key::OnTop), Message::ToggleOnTop), Icon::Pin).checked(media.on_top),
+        icon(Item::action(app.t(Key::OnTop), Message::ToggleOnTop), Icon::Pin).checked(app.on_top),
         icon(Item::action(app.t(Key::Repeat), Message::ToggleRepeat), Icon::Repeat).checked(media.repeat),
         Item::submenu(app.t(Key::AspectMenu), aspect(app)).glyph(Icon::Aspect.handle()).value(aspect_now(app)),
         Item::separator(),

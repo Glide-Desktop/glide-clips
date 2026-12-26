@@ -17,9 +17,14 @@ impl App {
     pub(super) fn seek_fraction(&mut self, fraction: f32) -> Task<Message> {
         let Some(media) = &self.media else { return Task::none() };
         let at = media.length().mul_f32(fraction.clamp(0.0, 1.0));
-        self.seek_timeline(at, false);
+        self.drag_to(at, false);
         self.chrome.moved = Instant::now();
         Task::none()
+    }
+
+    pub(super) fn seek_released(&mut self) {
+        self.remember();
+        self.tell_seeked();
     }
 
     pub(super) fn shift_subtitles(&mut self, delta: i64) {
@@ -40,10 +45,8 @@ impl App {
     }
 
     pub(super) fn toggle_on_top(&mut self) {
-        if let Some(media) = &mut self.media {
-            media.on_top = !media.on_top;
-            window_traits::request(window_traits::Call::KeepAbove(media.on_top));
-        }
+        self.on_top = !self.on_top;
+        window_traits::request(window_traits::Call::KeepAbove(self.on_top));
     }
 
     pub(super) fn set_aspect(&mut self, aspect: Aspect) {
@@ -93,7 +96,7 @@ impl App {
             (media.timeline.clips.get(index).map_or(crate::timeline::MAIN, |clip| clip.from), source)
         });
         if let Some(grabber) = self.hover_grabber(from) {
-            grabber.request(u64::from(bucket), vec![source], false);
+            grabber.request(vec![(u64::from(bucket), source)], false);
         }
         Task::none()
     }
